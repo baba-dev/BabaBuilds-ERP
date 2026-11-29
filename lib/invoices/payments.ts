@@ -10,6 +10,7 @@ import { applyInvoiceStatusStamp, getInvoiceStampDescriptor } from "@/lib/invoic
 import { computeWithheldAmount, defaultDepositDueDate, deriveReturnPeriodKey } from "@/lib/tax/withholding";
 import { appendTaxAuditEvent, newTaxCorrelationId } from "@/lib/tax/audit";
 import { addInvoiceEvent } from "@/lib/invoices/events";
+import { closeActiveQrs } from "@/lib/razorpay-qr/service";
 import { commitInvoiceStock, InvoiceStockError } from "@/lib/invoices/stock";
 import { effectiveTotal } from "@/lib/invoices/serialize";
 import type { PaymentMethodValue } from "@/lib/invoices/types";
@@ -302,6 +303,8 @@ export async function recordInvoicePayment(
     }
   }
   await invalidateInvoiceCaches(input.workspaceId, "payment");
+  // Any Razorpay QR was made for the amount due before this payment: retire it so a stale one is never shown or paid again.
+  try { await closeActiveQrs(input.invoiceId, "payment recorded"); } catch (error) { console.error("[invoice-payment] closing the Razorpay QR failed", error); }
   if (result.becamePaid) {
     dispatchNotification({
       event: "INVOICE_PAID",
