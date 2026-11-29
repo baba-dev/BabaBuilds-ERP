@@ -269,6 +269,7 @@ export const SAMPLE_INVOICES: Record<string, PDFParams> = {
   paidUpi: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, status: "PAID", payment: { paidOn: day("2026-04-30") }, upi: fixtureUpi, staticQrs: [fixtureQr("Paytm")] }),
   usdUpi: makeParams({ client: { ...baseClient, country: "United States", isExport: true, taxId: null }, baseCurrency: "USD", userLocale: "en-US", upi: fixtureUpi, staticQrs: [fixtureQr("Paytm")] }, 2, true),
   razorpayQr: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, paymentLink: "https://rzp.io/i/rq1", upi: fixtureUpi, razorpayQr: fixtureRazorpayQr(18880) }),
+  razorpayQrImage: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, razorpayQr: { uri: null, imagePath: `/payment-qr/${FIXTURE_QR_DIR_WORKSPACE}/paytm.png`, amountRupees: 18880, validUntil: day("2099-01-31") } }),
   razorpayQrOnly: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, razorpayQr: fixtureRazorpayQr(18880) }),
   razorpayQrTds: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, tds: { section: "194J", ratePercent: 10, amount: 1600 }, razorpayQr: fixtureRazorpayQr(17280) }),
   razorpayQrWrongAmount: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, paymentLink: "https://rzp.io/i/rq2", razorpayQr: fixtureRazorpayQr(5000) }),

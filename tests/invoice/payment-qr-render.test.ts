@@ -170,6 +170,26 @@ describe("Pay-Fast with the Razorpay dynamic QR", () => {
   });
 });
 
+describe("Razorpay QR that is an image (account without the UPI string)", () => {
+  it("draws the stored image as the main QR on Pay-Fast and shows the valid-until date", async () => {
+    const { text, bytes } = await renderFixture("razorpayQrImage", "DESIGN_4");
+    expect(text).toContain("SCAN TO PAY");
+    expect(text).toContain("Valid until 31 Jan 2099");
+    expect(await hasImage(bytes)).toBe(true);
+  });
+
+  it("falls back to bank details when the stored image file is missing", async () => {
+    const { text } = await renderFixture("razorpayQrImage", "DESIGN_4");
+    expect(text).not.toContain("PAY BY BANK TRANSFER");
+    await fs.rm(path.join(root, "payment-qr", FIXTURE_QR_DIR_WORKSPACE, "paytm.png"));
+    const gone = await renderFixture("razorpayQrImage", "DESIGN_4");
+    expect(gone.text).toContain("PAY BY BANK TRANSFER");
+    expect(gone.text).not.toContain("Valid until");
+    const png = await sharp({ create: { width: 160, height: 160, channels: 3, background: "#ffffff" } }).png().toBuffer();
+    await fs.writeFile(path.join(root, "payment-qr", FIXTURE_QR_DIR_WORKSPACE, "paytm.png"), png);
+  });
+});
+
 describe("Receipt with the Razorpay dynamic QR", () => {
   it("draws exactly one QR, the dynamic one, with its valid-until date", async () => {
     const { text } = await renderFixture("razorpayQr", "DESIGN_8");

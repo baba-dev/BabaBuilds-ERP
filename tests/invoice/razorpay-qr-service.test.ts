@@ -20,6 +20,8 @@ const baseProfile = () => ({ razorpayDynamicQr: true, razorpayKeyId: "rzp_test_k
 const createQr = vi.fn();
 const closeQr = vi.fn(async () => true);
 vi.mock("@/lib/razorpay-qr/client", () => ({ createQr: (...a: unknown[]) => createQr(...a), closeQr: (...a: unknown[]) => closeQr(...(a as [])) }));
+const downloadQrImage = vi.fn(async () => null as string | null);
+vi.mock("@/lib/razorpay-qr/image", () => ({ downloadQrImage: (...a: unknown[]) => downloadQrImage(...(a as [])) }));
 vi.mock("@/lib/encryption", () => ({ decrypt: (s: string) => s.replace(/^enc:/, "") }));
 vi.mock("@/lib/entitlements", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/entitlements")>()), loadWorkspaceBillingSnapshot: async () => ({}), canInjectGatewayPaymentLinks: () => snapshotPaid }));
 let redisOn = false;
@@ -57,7 +59,7 @@ const parsed = (over: Record<string, unknown> = {}) => ({ id: "qr_new", imageUrl
 beforeEach(() => {
   redisOn = false; lockFree = true; redis.set.mockClear(); redis.del.mockClear();
   qrs = []; invoice = baseInvoice(); profile = baseProfile(); snapshotPaid = true; nextId = 1; failNextCreateWithUnique = false;
-  createQr.mockReset(); closeQr.mockClear(); createQr.mockResolvedValue(parsed());
+  createQr.mockReset(); closeQr.mockClear(); downloadQrImage.mockReset(); downloadQrImage.mockResolvedValue(null); createQr.mockResolvedValue(parsed());
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 
@@ -225,5 +227,45 @@ describe("qrSupplyType", () => {
     expect(qrSupplyType("29", "29", "SEZ_WP")).toBe("interstate");
     expect(qrSupplyType(null, "27", null)).toBeNull();
     expect(qrSupplyType("29", null, null)).toBeNull();
+  });
+});
+
+describe("when Razorpay returns only an image URL (no UPI string)", () => {
+  const imageOnly = () => parsed({ upiUri: null, imageUrl: "https://rzp.io/i/img1" });
+
+  it("keeps a private copy of the image and stores its path (generation path)", async () => {
+    createQr.mockResolvedValue(imageOnly());
+    downloadQrImage.mockResolvedValue("/payment-qr/ws1/rzp-qr_new-ab12.png");
+    const pending = await prepareInvoiceQr({
+      workspaceId: "ws1", invoiceId: "pre_2", invoiceNumber: "INV/26-27/003", invoiceDate: new Date("2026-11-29"), dueDate: new Date(Date.now() + 7 * 86_400_000),
+      clientName: "Acme", currency: "INR", paidFeatures: true, amountRupees: 17280, gstAmountRupees: 2880, placeOfSupply: "29", supplyOverride: null, profile: baseProfile(),
+    });
+    expect(downloadQrImage).toHaveBeenCalledWith("https://rzp.io/i/img1", "ws1", "qr_new");
+    expect(pending).toMatchObject({ upiUri: null, imagePath: "/payment-qr/ws1/rzp-qr_new-ab12.png" });
+    await saveInvoiceQr(prisma as never, pending!);
+    expect(qrs[0]).toMatchObject({ imagePath: "/payment-qr/ws1/rzp-qr_new-ab12.png", upiUri: null });
+  });
+
+  it("does the same when created lazily for an existing invoice", async () => {
+    createQr.mockResolvedValue(imageOnly());
+    downloadQrImage.mockResolvedValue("/payment-qr/ws1/rzp-qr_new-cd34.png");
+    const r = await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
+    expect(r).toMatchObject({ upiUri: null, imagePath: "/payment-qr/ws1/rzp-qr_new-cd34.png" });
+    expect(qrs[0].imagePath).toBe("/payment-qr/ws1/rzp-qr_new-cd34.png");
+  });
+
+  it("closes the QR and returns null when the image cannot be kept", async () => {
+    createQr.mockResolvedValue(imageOnly());
+    downloadQrImage.mockResolvedValue(null);
+    expect(await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).toBeNull();
+    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
+    expect(qrs).toHaveLength(0);
+  });
+
+  it("closes the QR when it has neither a UPI string nor an image URL", async () => {
+    createQr.mockResolvedValue(parsed({ upiUri: null, imageUrl: null }));
+    expect(await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).toBeNull();
+    expect(downloadQrImage).not.toHaveBeenCalled();
+    expect(closeQr).toHaveBeenCalled();
   });
 });

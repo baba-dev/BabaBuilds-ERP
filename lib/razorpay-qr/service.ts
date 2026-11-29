@@ -8,6 +8,7 @@ import { effectiveTotal } from "@/lib/invoices/serialize";
 import { getRedisClient } from "@/lib/redis/client";
 import { loadRedisConfig, redisKey } from "@/lib/redis/config";
 import { closeQr, createQr, type QrKeys } from "@/lib/razorpay-qr/client";
+import { downloadQrImage } from "@/lib/razorpay-qr/image";
 import { buildQrCreateBody, closeByFor, toPaise } from "@/lib/razorpay-qr/request";
 
 export type EnsuredQr = { qrId: string; upiUri: string | null; imagePath: string | null; closeBy: Date };
@@ -72,12 +73,15 @@ async function createValidatedQr(c: CreateCore): Promise<PendingQr | null> {
     await closeQr(c.keys, created.id);
     return null;
   }
-  if (!created.upiUri) {
-    console.warn("[razorpay-qr] No UPI string returned (qr_image_content not enabled?); not using it. Closing it.");
+  // No UPI string (qr_image_content is not enabled on the account): keep a private copy of the QR image instead.
+  let imagePath: string | null = null;
+  if (!created.upiUri && created.imageUrl) imagePath = await downloadQrImage(created.imageUrl, c.workspaceId, created.id);
+  if (!created.upiUri && !imagePath) {
+    console.warn("[razorpay-qr] Razorpay returned neither a UPI string nor a usable image; not using the QR. Closing it.");
     await closeQr(c.keys, created.id);
     return null;
   }
-  return { workspaceId: c.workspaceId, invoiceId: c.invoiceId, razorpayQrId: created.id, amountPaise: toPaise(c.amountRupees), upiUri: created.upiUri, imagePath: null, closeBy, keys: c.keys };
+  return { workspaceId: c.workspaceId, invoiceId: c.invoiceId, razorpayQrId: created.id, amountPaise: toPaise(c.amountRupees), upiUri: created.upiUri, imagePath, closeBy, keys: c.keys };
 }
 
 /**
