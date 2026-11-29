@@ -249,3 +249,36 @@ Existing app secrets you may want to double-check are present in `/var/www/babab
 - [ ] D: 11 ledger rows, last three checksums match; site still 200
 - [ ] E: deploy dispatched on green current `main`
 - [ ] F: service on Node 26, all URLs 200, compare page and UPI settings work
+
+## Addendum: stage 4 (Razorpay dynamic QR), one more migration
+
+Apply this the same way as sections A to D, **before** deploying the stage 4 release. The deploy guard compares the whole ledger, so a release containing this migration is refused until it is applied.
+
+| Migration | What it does | `git hash-object` | sha256 (Prisma checksum) |
+|---|---|---|---|
+| `20261129120000_razorpay_dynamic_qr` | `BusinessProfile.razorpayDynamicQr BOOLEAN NOT NULL DEFAULT false`; new table `InvoiceRazorpayQr` with 4 indexes, two foreign keys (cascade) and a partial unique index `InvoiceRazorpayQr_one_active_per_invoice` (one ACTIVE QR per invoice) | `0cad8629c44b34e86da49d361be1f884b095b101` | `8b3712e14822c235ad67e56e4de7c1515f26f450c49ca8f8f264734918490f84` |
+
+- It is additive. A constant `DEFAULT false` is a metadata-only change on PostgreSQL 11+, so it does not rewrite `BusinessProfile`. The feature is off for every workspace until its owner turns it on.
+- After it, `migrate status` should show up to date and the ledger should have **12** rows (the last one being this migration). If you already applied the three invoice-designs migrations, `migrate status` must list exactly this one as pending.
+- In the drill (section B) add this file to the `for m in ...` loop, then check `\d "InvoiceRazorpayQr"` shows the partial unique index.
+- **No new cron and no new secret.** The existing `sync-payments` cron (every 15 minutes) now also polls active QR codes with each workspace's own saved Razorpay keys.
+- **Optional env var** `RAZORPAY_QR_IMAGE_EXTRA_HOSTS` (comma-separated exact hostnames): only needed if Razorpay's QR image link redirects to a host other than `rzp.io` or `*.razorpay.com`. Add it to `/var/www/bababuilds-erp/.env` and `sudo systemctl restart bababuilds-erp.service`. Leave it unset unless the canary below says a host is not allowed.
+
+### Canary: run once with a real Razorpay account (test-mode keys are fine)
+
+Razorpay's documentation is ambiguous about two things this feature depends on (whether the UPI string `image_content` is returned, and how far in the future `close_by` may be). The canary settles both for your account. It creates a 1 rupee single-use QR with the workspace's saved keys, prints only the response shape and closes the QR. It never prints keys or the UPI string.
+
+```bash
+cd /root/reviewed-source          # the verified checkout from section C1, with npm ci already run
+export DATABASE_URL="$(grep -E '^DATABASE_URL=' /etc/bababuilds-erp/production-database.env | head -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//')"
+npx tsx --conditions react-server scripts/razorpay-qr-canary.ts <workspaceId> --yes
+unset DATABASE_URL
+```
+
+Read the output:
+- `create: FAILED` and a QR Codes hint: ask Razorpay Support to enable QR Codes on the account. Leave the switch off.
+- `image_content: present, a upi://pay string`: best case, nothing else needed.
+- `image_content: absent`: the image fallback is used. `image_url host: ... (allowed)` on every hop is fine. A line ending `(NOT allowed ...)` means add that host to `RAZORPAY_QR_IMAGE_EXTRA_HOSTS` or no dynamic QR will be drawn.
+- `close_by: accepted (30 days)`: good. `close_by: SHORTENED ... not usable on a PDF`: Razorpay limits expiry on your account to under a day, so the QR is closed and not used; leave the switch off (the payment link and UPI QRs remain).
+
+Test-mode QR codes can only be scanned in live mode, so the canary proves creation and the response shape, not a payment. To prove the polling end to end, turn the switch on for one internal workspace, generate a small Pay-Fast invoice, pay it from a UPI app, and confirm within about 15 minutes that the invoice shows a UPI payment with the Razorpay payment id as its reference. The cron log (`/var/log/bababuilds/cron.log`) lists the result under `qr`.
