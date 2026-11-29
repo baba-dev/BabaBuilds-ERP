@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { CheckCircle2, Lock } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { Field, Panel, ReadOnlyBanner, SaveBar, SecretField, useSectionForm } from "../form-kit";
 import type { SectionProps } from "./types";
@@ -18,7 +19,7 @@ export function PaymentsSection({ data, canManage, reload }: SectionProps) {
   const [tab, setTab] = useState<"RAZORPAY" | "STRIPE">((data.defaultGateway as "RAZORPAY" | "STRIPE") || (india ? "RAZORPAY" : "STRIPE"));
   const form = useSectionForm({
     section: "payments",
-    initial: { razorpayKeyId: data.razorpayKeyId ?? "", stripePublishableKey: data.stripePublishableKey ?? "", defaultGateway: (data.defaultGateway as "RAZORPAY" | "STRIPE") || (india ? "RAZORPAY" : "STRIPE") },
+    initial: { razorpayKeyId: data.razorpayKeyId ?? "", stripePublishableKey: data.stripePublishableKey ?? "", defaultGateway: (data.defaultGateway as "RAZORPAY" | "STRIPE") || (india ? "RAZORPAY" : "STRIPE"), razorpayDynamicQr: data.razorpayDynamicQr === true },
   });
   const { values: v, set, errors } = form;
   const ready = { RAZORPAY: !!data.razorpayKeyId && !!data.hasRazorpayKeySecret, STRIPE: !!data.stripePublishableKey && !!data.hasStripeSecretKey };
@@ -40,6 +41,10 @@ export function PaymentsSection({ data, canManage, reload }: SectionProps) {
           <div className="grid gap-4" role="tabpanel">
             <Field label={t("razorpayKeyId")} error={errors.razorpayKeyId} hint={t("razorpayHint")}>{(p) => <Input {...p} value={v.razorpayKeyId} spellCheck={false} placeholder="rzp_live_…" onChange={(e) => set("razorpayKeyId", e.target.value.trim())} disabled={locked} className="font-mono" />}</Field>
             <SecretField secretKey="razorpayKeySecret" label={t("razorpaySecret")} configured={!!data.hasRazorpayKeySecret} disabled={locked} onChanged={reload} />
+            <div className="flex items-start justify-between gap-4 rounded-xl border border-border/70 p-4">
+              <div className="min-w-0"><p id="rzp-dynamic-qr-label" className="text-sm font-medium">{t("dynamicQr")}</p><p className="mt-0.5 text-xs text-muted-foreground">{t("dynamicQrHint")}</p></div>
+              <Switch checked={v.razorpayDynamicQr} onCheckedChange={(on) => set("razorpayDynamicQr", on)} disabled={locked || !ready.RAZORPAY} aria-labelledby="rzp-dynamic-qr-label" />
+            </div>
           </div>
         ) : (
           <div className="grid gap-4" role="tabpanel">
