@@ -1,4 +1,5 @@
 import "server-only";
+import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { decrypt } from "@/lib/encryption";
@@ -28,6 +29,93 @@ export function keysFromProfile(profile: ProfileKeys | null): QrKeys | null {
   try { secret = decrypt(profile.razorpayKeySecret); } catch { /* legacy rows may hold the plaintext secret */ }
   return { keyId: profile.razorpayKeyId, keySecret: secret };
 }
+
+/** intrastate when the place of supply is the supplier's own state; SEZ supplies are interstate; null when either is unknown. */
+export function qrSupplyType(supplierStateCode: string | null | undefined, placeOfSupply: string | null | undefined, supplyOverride: string | null | undefined): "intrastate" | "interstate" | null {
+  if (supplyOverride === "SEZ_WP" || supplyOverride === "SEZ_WOP") return "interstate";
+  if (!supplierStateCode || !placeOfSupply) return null;
+  return supplierStateCode === placeOfSupply ? "intrastate" : "interstate";
+}
+
+/** A QR created at Razorpay but not yet stored: used at generation time, before the invoice row exists. */
+export type PendingQr = {
+  workspaceId: string;
+  invoiceId: string;
+  razorpayQrId: string;
+  amountPaise: number;
+  upiUri: string | null;
+  imagePath: string | null;
+  closeBy: Date;
+  keys: QrKeys;
+};
+
+type CreateCore = {
+  keys: QrKeys; workspaceId: string; invoiceId: string; invoiceNumber: string; invoiceDate: Date; dueDate: Date; clientName: string;
+  amountRupees: number; gstAmountRupees: number; businessGstin: string | null; supply: "intrastate" | "interstate" | null; now: Date;
+};
+
+const rowData = (q: PendingQr) => ({
+  workspaceId: q.workspaceId, invoiceId: q.invoiceId, razorpayQrId: q.razorpayQrId, amountPaise: q.amountPaise, upiUri: q.upiUri, imagePath: q.imagePath, closeBy: q.closeBy,
+});
+
+/** Calls Razorpay and keeps the QR only if it is usable on a PDF (a UPI string, and at least a day of life). Closes it otherwise. */
+async function createValidatedQr(c: CreateCore): Promise<PendingQr | null> {
+  const target = closeByFor(c.dueDate, c.now);
+  const created = await createQr(c.keys, buildQrCreateBody({
+    amountRupees: c.amountRupees, invoiceId: c.invoiceId, invoiceNumber: c.invoiceNumber, invoiceDate: c.invoiceDate, customerName: c.clientName,
+    businessGstin: c.businessGstin, gstAmountRupees: c.gstAmountRupees, supply: c.supply, now: c.now, closeByTarget: target,
+  }));
+  if (!created) return null;
+  const closeBy = created.closeBy ?? target;
+  if (closeBy.getTime() - c.now.getTime() < MIN_USEFUL_LIFE_MS) {
+    console.warn("[razorpay-qr] Razorpay gave the QR a short life; not using it. Closing it.");
+    await closeQr(c.keys, created.id);
+    return null;
+  }
+  if (!created.upiUri) {
+    console.warn("[razorpay-qr] No UPI string returned (qr_image_content not enabled?); not using it. Closing it.");
+    await closeQr(c.keys, created.id);
+    return null;
+  }
+  return { workspaceId: c.workspaceId, invoiceId: c.invoiceId, razorpayQrId: created.id, amountPaise: toPaise(c.amountRupees), upiUri: created.upiUri, imagePath: null, closeBy, keys: c.keys };
+}
+
+/**
+ * Generation-time creation. The invoice row does not exist yet (the PDF is drawn first), so the caller passes a pre-generated
+ * invoice id, gets a PendingQr to draw on the PDF, stores it with saveInvoiceQr inside the invoice transaction, and calls
+ * discardInvoiceQr if the invoice is not saved. Never throws.
+ */
+export async function prepareInvoiceQr(args: {
+  workspaceId: string; invoiceId: string; invoiceNumber: string; invoiceDate: Date; dueDate: Date; clientName: string; currency: string;
+  paidFeatures: boolean; amountRupees: number; gstAmountRupees: number; placeOfSupply: string | null; supplyOverride: string | null;
+  profile: ProfileKeys & { razorpayDynamicQr?: boolean | null; gstin?: string | null; gstStateCode?: string | null };
+}): Promise<PendingQr | null> {
+  try {
+    const keys = keysFromProfile(args.profile);
+    if (args.currency !== "INR" || !args.paidFeatures || !args.profile.razorpayDynamicQr || !keys || args.amountRupees <= 0.004) return null;
+    return await createValidatedQr({
+      keys, workspaceId: args.workspaceId, invoiceId: args.invoiceId, invoiceNumber: args.invoiceNumber, invoiceDate: args.invoiceDate, dueDate: args.dueDate,
+      clientName: args.clientName, amountRupees: args.amountRupees, gstAmountRupees: args.gstAmountRupees, businessGstin: args.profile.gstin ?? null,
+      supply: qrSupplyType(args.profile.gstStateCode, args.placeOfSupply, args.supplyOverride), now: new Date(),
+    });
+  } catch (err) {
+    console.error("[razorpay-qr] prepare failed (non-fatal):", err instanceof Error ? err.message.slice(0, 200) : "error");
+    return null;
+  }
+}
+
+/** Stores a prepared QR. Takes the invoice transaction client so the row exists only if the invoice does. */
+export async function saveInvoiceQr(db: Pick<Prisma.TransactionClient, "invoiceRazorpayQr">, pending: PendingQr): Promise<void> {
+  await db.invoiceRazorpayQr.create({ data: rowData(pending) });
+}
+
+/** Closes a prepared QR that was never stored (invoice number collision, failed save). Never throws. */
+export async function discardInvoiceQr(pending: PendingQr | null): Promise<void> {
+  if (!pending) return;
+  await closeQr(pending.keys, pending.razorpayQrId).catch(() => false);
+}
+
+export const newInvoiceId = (): string => randomUUID();
 
 const toEnsured = (row: { razorpayQrId: string; upiUri: string | null; imagePath: string | null; closeBy: Date }): EnsuredQr =>
   ({ qrId: row.razorpayQrId, upiUri: row.upiUri, imagePath: row.imagePath, closeBy: row.closeBy });
@@ -100,37 +188,20 @@ async function doEnsure({ workspaceId, invoiceId }: { workspaceId: string; invoi
   }
 
   try {
-    const pos = invoice.gstPlaceOfSupply;
-    const sez = invoice.gstSupplyOverride === "SEZ_WP" || invoice.gstSupplyOverride === "SEZ_WOP";
-    const supply = sez ? "interstate" : pos && profile.gstStateCode ? (pos === profile.gstStateCode ? "intrastate" : "interstate") : null;
-    const target = closeByFor(invoice.dueDate ?? invoice.invoiceDate, now);
-    const created = await createQr(keys, buildQrCreateBody({
-      amountRupees, invoiceId, invoiceNumber: invoice.invoiceNumber, invoiceDate: invoice.invoiceDate, customerName: invoice.clientName,
-      businessGstin: profile.gstin ?? null, gstAmountRupees: Number(invoice.taxAmount ?? 0), supply, now, closeByTarget: target,
-    }));
+    const created = await createValidatedQr({
+      keys, workspaceId, invoiceId, invoiceNumber: invoice.invoiceNumber, invoiceDate: invoice.invoiceDate, dueDate: invoice.dueDate ?? invoice.invoiceDate,
+      clientName: invoice.clientName, amountRupees, gstAmountRupees: Number(invoice.taxAmount ?? 0), businessGstin: profile.gstin ?? null,
+      supply: qrSupplyType(profile.gstStateCode, invoice.gstPlaceOfSupply, invoice.gstSupplyOverride), now,
+    });
     if (!created) return null;
 
-    const closeBy = created.closeBy ?? target;
-    if (closeBy.getTime() - now.getTime() < MIN_USEFUL_LIFE_MS) {
-      console.warn("[razorpay-qr] Razorpay gave the QR a short life; not using it. Closing it.");
-      await closeQr(keys, created.id);
-      return null;
-    }
-    if (!created.upiUri) {
-      console.warn("[razorpay-qr] No UPI string returned (qr_image_content not enabled?); not using it. Closing it.");
-      await closeQr(keys, created.id);
-      return null;
-    }
-
     try {
-      const row = await prisma.invoiceRazorpayQr.create({
-        data: { workspaceId, invoiceId, razorpayQrId: created.id, amountPaise: toPaise(amountRupees), upiUri: created.upiUri, imagePath: null, closeBy },
-      });
+      const row = await prisma.invoiceRazorpayQr.create({ data: rowData(created) });
       return toEnsured(row);
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
         // Someone else created the ACTIVE QR first. Ours would never be paid into the books: close it.
-        await closeQr(keys, created.id);
+        await closeQr(keys, created.razorpayQrId);
         const winner = await prisma.invoiceRazorpayQr.findFirst({ where: { invoiceId, status: "ACTIVE" } });
         return winner ? toEnsured(winner) : null;
       }

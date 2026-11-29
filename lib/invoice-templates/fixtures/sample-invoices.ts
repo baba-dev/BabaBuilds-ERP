@@ -106,6 +106,12 @@ const day = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
 export const FIXTURE_QR_DIR_WORKSPACE = "fixture-ws";
 const fixtureQr = (name: string) => ({ label: name, imagePath: `/payment-qr/${FIXTURE_QR_DIR_WORKSPACE}/${name.toLowerCase()}.png` });
 const fixtureUpi = { vpa: "shop@okhdfc", payeeName: "Baba & Sons" };
+const fixtureRazorpayQr = (amountRupees: number, validUntil = day("2099-01-31")) => ({
+  uri: `upi://pay?pa=rzp.qr%40icici&pn=Baba%20Sons&am=${amountRupees.toFixed(2)}&cu=INR&tn=INV`,
+  imagePath: null,
+  amountRupees,
+  validUntil,
+});
 
 const statementHistory: StatementInput = {
   previousBalance: 3500,
@@ -262,6 +268,13 @@ export const SAMPLE_INVOICES: Record<string, PDFParams> = {
   tdsUpi: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, tds: { section: "194J", ratePercent: 10, amount: 1600 }, upi: fixtureUpi }),
   paidUpi: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, status: "PAID", payment: { paidOn: day("2026-04-30") }, upi: fixtureUpi, staticQrs: [fixtureQr("Paytm")] }),
   usdUpi: makeParams({ client: { ...baseClient, country: "United States", isExport: true, taxId: null }, baseCurrency: "USD", userLocale: "en-US", upi: fixtureUpi, staticQrs: [fixtureQr("Paytm")] }, 2, true),
+  razorpayQr: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, paymentLink: "https://rzp.io/i/rq1", upi: fixtureUpi, razorpayQr: fixtureRazorpayQr(18880) }),
+  razorpayQrOnly: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, razorpayQr: fixtureRazorpayQr(18880) }),
+  razorpayQrTds: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, tds: { section: "194J", ratePercent: 10, amount: 1600 }, razorpayQr: fixtureRazorpayQr(17280) }),
+  razorpayQrWrongAmount: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, paymentLink: "https://rzp.io/i/rq2", razorpayQr: fixtureRazorpayQr(5000) }),
+  razorpayQrExpired: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, paymentLink: "https://rzp.io/i/rq3", razorpayQr: fixtureRazorpayQr(18880, day("2020-01-01")) }),
+  razorpayQrPaid: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, status: "PAID", payment: { paidOn: day("2026-04-30") }, razorpayQr: fixtureRazorpayQr(18880) }),
+  razorpayQrPartial: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, status: "PARTIALLY_PAID", payment: { paidOn: day("2026-04-30"), amountPaid: 8000 }, razorpayQr: fixtureRazorpayQr(10880) }),
   invalidUpi: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, upi: { vpa: "not a vpa" } }),
   missingStaticFile: makeLineParams(gstLines, { gst: { placeOfSupply: "29" }, staticQrs: [{ label: "Ghost", imagePath: "/payment-qr/fixture-ws/does-not-exist.png" }] }),
 };

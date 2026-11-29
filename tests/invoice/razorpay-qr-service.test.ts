@@ -49,7 +49,8 @@ vi.mock("@/lib/prisma", () => ({
   },
 }));
 
-import { closeActiveQrs, ensureInvoiceQr } from "@/lib/razorpay-qr/service";
+import { closeActiveQrs, discardInvoiceQr, ensureInvoiceQr, prepareInvoiceQr, qrSupplyType, saveInvoiceQr } from "@/lib/razorpay-qr/service";
+import { prisma } from "@/lib/prisma";
 
 const parsed = (over: Record<string, unknown> = {}) => ({ id: "qr_new", imageUrl: "https://rzp.io/i/x", upiUri: "upi://pay?pa=a@b&am=172.80", closeBy: new Date(Date.now() + 40 * 86_400_000), status: "active", ...over });
 
@@ -173,5 +174,56 @@ describe("closeActiveQrs", () => {
     await closeActiveQrs("inv1", "partial payment");
     expect(qrs[0]).toMatchObject({ status: "CLOSED", closeReason: "partial payment" });
     expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
+  });
+});
+
+describe("generation-time QR (the invoice row does not exist yet)", () => {
+  const args = () => ({
+    workspaceId: "ws1", invoiceId: "pre_1", invoiceNumber: "INV/26-27/002", invoiceDate: new Date("2026-11-29"), dueDate: new Date(Date.now() + 7 * 86_400_000),
+    clientName: "Acme", currency: "INR", paidFeatures: true, amountRupees: 17280, gstAmountRupees: 2880, placeOfSupply: "29", supplyOverride: null as string | null,
+    profile: baseProfile(),
+  });
+
+  it("creates the QR with the pre-generated invoice id in the notes and writes nothing to the database", async () => {
+    const pending = await prepareInvoiceQr(args());
+    expect(pending).toMatchObject({ razorpayQrId: "qr_new", invoiceId: "pre_1", amountPaise: 1728000, upiUri: "upi://pay?pa=a@b&am=172.80" });
+    expect(createQr.mock.calls[0][1].notes).toMatchObject({ invoiceId: "pre_1", invoiceNumber: "INV/26-27/002" });
+    expect(qrs).toHaveLength(0);
+  });
+
+  it.each([
+    ["not INR", (a: ReturnType<typeof args>) => { a.currency = "USD"; }],
+    ["no paid features", (a: ReturnType<typeof args>) => { a.paidFeatures = false; }],
+    ["switch off", (a: ReturnType<typeof args>) => { a.profile.razorpayDynamicQr = false; }],
+    ["no secret", (a: ReturnType<typeof args>) => { (a.profile as Record<string, unknown>).razorpayKeySecret = null; }],
+    ["nothing to collect", (a: ReturnType<typeof args>) => { a.amountRupees = 0; }],
+  ])("returns null and does not call Razorpay: %s", async (_n, arrange) => {
+    const a = args(); arrange(a);
+    expect(await prepareInvoiceQr(a)).toBeNull();
+    expect(createQr).not.toHaveBeenCalled();
+  });
+
+  it("saveInvoiceQr stores the row as ACTIVE for the invoice", async () => {
+    const pending = await prepareInvoiceQr(args());
+    await saveInvoiceQr(prisma as never, pending!);
+    expect(qrs).toHaveLength(1);
+    expect(qrs[0]).toMatchObject({ invoiceId: "pre_1", razorpayQrId: "qr_new", status: "ACTIVE" });
+  });
+
+  it("discardInvoiceQr closes the orphan at Razorpay and never throws", async () => {
+    const pending = await prepareInvoiceQr(args());
+    await discardInvoiceQr(pending);
+    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
+    await expect(discardInvoiceQr(null)).resolves.toBeUndefined();
+  });
+});
+
+describe("qrSupplyType", () => {
+  it("is intrastate for the same state, interstate otherwise, interstate for SEZ, null when unknown", () => {
+    expect(qrSupplyType("29", "29", null)).toBe("intrastate");
+    expect(qrSupplyType("29", "27", null)).toBe("interstate");
+    expect(qrSupplyType("29", "29", "SEZ_WP")).toBe("interstate");
+    expect(qrSupplyType(null, "27", null)).toBeNull();
+    expect(qrSupplyType("29", null, null)).toBeNull();
   });
 });

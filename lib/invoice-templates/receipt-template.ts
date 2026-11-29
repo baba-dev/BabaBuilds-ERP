@@ -7,7 +7,7 @@ import { buildAccentTokens, resolveAccent } from "@/lib/invoice-templates/shared
 import { safeText } from "@/lib/invoice-templates/shared/fonts";
 import { formatMoney } from "@/lib/invoice-templates/shared/format";
 import { drawTotalsBlock, measureTotalsBlock } from "@/lib/invoice-templates/shared/totals";
-import { drawPreparedQr, prepareQr, type PreparedQr } from "@/lib/invoice-templates/shared/qr-panel";
+import { drawPreparedQr, formatValidUntil, prepareQr, type PreparedQr } from "@/lib/invoice-templates/shared/qr-panel";
 
 const MARGIN = 12;
 const BOTTOM_MARGIN = 30;
@@ -155,7 +155,7 @@ const receiptTemplate: InvoiceTemplate = {
         });
         addLinkAnnotation(pdfDoc, page, MARGIN, paperHeight - (linkTop + linkLines.length * 7.5), contentWidth, linkLines.length * 7.5 + 2, source.url);
       } else {
-        const detail = source.kind === "UPI" ? `UPI · ${source.vpa}` : `Scan, then type the amount · ref ${vm.invoiceNumber}`;
+        const detail = source.kind === "RAZORPAY_QR" ? `Valid until ${formatValidUntil(source.validUntil, vm.userLocale)}` : source.kind === "UPI" ? `UPI · ${source.vpa}` : `Scan, then type the amount · ref ${vm.invoiceNumber}`;
         for (const text of wrapTextByWidth(fonts.regular, safeText(fonts.regular, detail), contentWidth, 6.5)) {
           drawText(page, paperHeight, fonts, text, centerX, y + 6.5, 6.5, { align: "center", color: MUTED });
           y += 8;
