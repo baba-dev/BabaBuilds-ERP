@@ -6779,7 +6779,9 @@
       "stripeHint": "يبدأ بـ pk_live_.",
       "stripeSecret": "المفتاح السري في Stripe",
       "default": "البوابة الافتراضية",
-      "defaultHint": "تُستخدم لروابط الدفع الجديدة."
+      "defaultHint": "تُستخدم لروابط الدفع الجديدة.",
+      "dynamicQr": "رمز QR ديناميكي من Razorpay",
+      "dynamicQrHint": "يضيف رمز UPI QR بمبلغ ثابت إلى كل فاتورة Pay-Fast ويسجل الدفعة تلقائياً. يجب تفعيل QR Codes في حساب Razorpay؛ وإلا تستخدم الفواتير رابط الدفع."
     },
     "shop": {
       "enable": "المتجر الإلكتروني العام",

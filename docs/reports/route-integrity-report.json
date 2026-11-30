@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-21T12:44:52.267Z",
+  "generatedAt": "2026-11-30T08:18:26.108Z",
   "summary": {
     "knownRoutes": 140,
     "checkedReferencedRoutes": 112,
@@ -300,6 +300,7 @@
       "route": "/delete-account",
       "exists": true,
       "references": [
+        "app/(dashboard)/settings/security/page.tsx",
         "app/delete-account/page.tsx",
         "app/privacy/page.tsx",
         "app/sitemap.ts"

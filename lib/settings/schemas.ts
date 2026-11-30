@@ -111,6 +111,7 @@ export const paymentsSchema = z.object({
   razorpayKeyId: optional(80),
   stripePublishableKey: optional(160),
   defaultGateway: z.enum(["RAZORPAY", "STRIPE"]).optional(),
+  razorpayDynamicQr: z.boolean().optional(),
 });
 
 export const shopSchema = z.object({

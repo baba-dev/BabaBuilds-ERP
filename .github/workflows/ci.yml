@@ -295,6 +295,74 @@ jobs:
             --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
             --sha "${{ github.sha }}"
 
+      # Exercise production artifact transport without VPS credentials.
+      - name: Upload immutable ARM64 candidate
+        id: immutable-upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: erp-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/erp-release/
+          archive: true
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Verify artifact upload receipt
+        env:
+          ARTIFACT_ID: ${{ steps.immutable-upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.immutable-upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[a-fA-F0-9]{64}$ ]]
+
+  artifact-transfer:
+    name: Immutable ARM64 artifact transfer
+    needs: arm64-release
+    if: ${{ github.event_name != 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download immutable ARM64 candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: erp-arm64-${{ github.sha }}
+          path: erp-release
+          digest-mismatch: error
+          skip-decompress: false
+      - name: Verify extracted layout, manifest and archive
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(find erp-release -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = "$(printf '%s\n' erp-release.tar.gz manifest.json)"
+          test -f erp-release/erp-release.tar.gz && test ! -L erp-release/erp-release.tar.gz
+          test -f erp-release/manifest.json && test ! -L erp-release/manifest.json
+          python3 ops/erp-release/package.py verify \
+            --archive erp-release/erp-release.tar.gz \
+            --manifest erp-release/manifest.json \
+            --sha "$EXPECTED_SHA"
+      - name: Reject a mismatched release SHA and corrupted archive
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          wrong_sha=$(printf '0%.0s' {1..40})
+          if python3 ops/erp-release/package.py verify \
+            --archive erp-release/erp-release.tar.gz \
+            --manifest erp-release/manifest.json --sha "$wrong_sha"; then
+            echo 'Unexpected acceptance of wrong SHA'; exit 1
+          fi
+          printf 'corruption-test' >> erp-release/erp-release.tar.gz
+          if python3 ops/erp-release/package.py verify \
+            --archive erp-release/erp-release.tar.gz \
+            --manifest erp-release/manifest.json --sha "$EXPECTED_SHA"; then
+            echo 'Unexpected acceptance of corrupted archive'; exit 1
+          fi
+          echo ERP_ARTIFACT_TRANSFER_PASS
+
   # Pull requests only: flags newly added dependencies with known vulnerabilities or disallowed licences.
   # Advisory (not in the gate): it needs the repository's dependency graph, which is on for public repos.
   dependency-review:
@@ -316,7 +384,7 @@ jobs:
   gate:
     name: CI gate
     if: ${{ always() }}
-    needs: [static, test, prisma, build, e2e-smoke, arm64-release]
+    needs: [static, test, prisma, build, e2e-smoke, arm64-release, artifact-transfer]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -325,6 +393,10 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if jq -e '."arm64-release".result == "success" and ."artifact-transfer".result != "success"' <<< "$RESULTS" >/dev/null; then
+            echo "::error::ARM64 artifact transfer was not verified"
+            exit 1
+          fi
           if echo "$RESULTS" | jq -e 'to_entries | any(.value.result == "failure" or .value.result == "cancelled")' >/dev/null; then
             echo "::error::One or more CI jobs failed or were cancelled."
             exit 1

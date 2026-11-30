@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { designUsesPaymentQrs, toPdfGst, toPdfLines, toPdfPaymentQrs } from "@/lib/invoice/pdf-params";
+import { designUsesPaymentQrs, toPdfGst, toPdfLines, toPdfPaymentQrs, toRazorpayQrParams } from "@/lib/invoice/pdf-params";
 
 describe("toPdfLines", () => {
   it("keeps quantity, unit price, rate and SAC from the composer", () => {
@@ -77,5 +77,32 @@ describe("designUsesPaymentQrs", () => {
     expect(designUsesPaymentQrs("DESIGN_4")).toBe(true);
     expect(designUsesPaymentQrs("DESIGN_8")).toBe(true);
     for (const id of ["DESIGN_1", "DESIGN_2", "DESIGN_3", "DESIGN_5", "DESIGN_6", "DESIGN_7", "", null, undefined]) expect(designUsesPaymentQrs(id as string | null | undefined), String(id)).toBe(false);
+  });
+});
+
+describe("Razorpay dynamic QR params", () => {
+  const closeBy = new Date("2027-01-31T00:00:00.000Z");
+  const pending = { workspaceId: "w", invoiceId: "i", razorpayQrId: "qr_1", amountPaise: 1728000, upiUri: "upi://pay?pa=a@b", imagePath: null, closeBy, keys: { keyId: "k", keySecret: "s" } };
+
+  it("turns a pending QR into render params without leaking its keys", () => {
+    const out = toRazorpayQrParams(pending);
+    expect(out).toEqual({ uri: "upi://pay?pa=a@b", imagePath: null, amountRupees: 17280, validUntil: closeBy });
+    expect(JSON.stringify(out)).not.toContain("keySecret");
+  });
+
+  it("is undefined when there is no pending QR", () => {
+    expect(toRazorpayQrParams(null)).toBeUndefined();
+  });
+
+  it("is carried through toPdfPaymentQrs only when given", () => {
+    const qr = { uri: "upi://pay?pa=a@b", imagePath: null, amountRupees: 1, validUntil: closeBy };
+    expect(toPdfPaymentQrs({}, [], qr).razorpayQr).toEqual(qr);
+    expect(toPdfPaymentQrs({}, [])).not.toHaveProperty("razorpayQr");
+  });
+
+  it("is only created for the designs that draw payment QRs", () => {
+    expect(designUsesPaymentQrs("DESIGN_4")).toBe(true);
+    expect(designUsesPaymentQrs("DESIGN_8")).toBe(true);
+    expect(designUsesPaymentQrs("DESIGN_3")).toBe(false);
   });
 });

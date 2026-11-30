@@ -17,7 +17,9 @@ import { snapshotGstFields } from "@/lib/gst/source";
 import { getFinancialYear, getNextInvoiceNumber } from "@/lib/document-numbering";
 import { supplierChargesGst } from "@/lib/msme/threshold";
 import { getClientRecipients } from "@/lib/clients/service";
-import { designUsesPaymentQrs, toPdfGst, toPdfLines, toPdfPaymentQrs } from "@/lib/invoice/pdf-params";
+import { designUsesPaymentQrs, toPdfGst, toPdfLines, toPdfPaymentQrs, toRazorpayQrParams } from "@/lib/invoice/pdf-params";
+import { canInjectGatewayPaymentLinks, loadWorkspaceBillingSnapshot } from "@/lib/entitlements";
+import { discardInvoiceQr, newInvoiceId, prepareInvoiceQr, saveInvoiceQr, type PendingQr } from "@/lib/razorpay-qr/service";
 import { loadPaymentQrImages } from "@/lib/invoice/payment-qr-loader";
 import { loadClientStatement } from "@/lib/invoice/statement-loader";
 
@@ -70,6 +72,11 @@ export async function finalizeInvoiceFromDraft(params: {
 
   let generatedPdfPath = "";
   let newInvoice: Awaited<ReturnType<typeof prisma.invoice.create>> | null = null;
+  // A Razorpay QR created for the current attempt, before the invoice row exists. Closed again if the invoice is not saved.
+  let pendingQr: PendingQr | null = null;
+  const wantsRazorpayQr = designUsesPaymentQrs(profile.invoiceTheme) && Boolean(profile.razorpayDynamicQr);
+  const pdfGst = toPdfGst(client, draftInput.gst);
+  const netPayable = Math.max(0, Math.round((totals.total - (tds?.amount ?? 0) + Number.EPSILON) * 100) / 100);
   let currentInvoiceNumber = "";
   let finalPdfFilename = "";
   const MAX_ATTEMPTS = 5;
@@ -87,6 +94,16 @@ export async function finalizeInvoiceFromDraft(params: {
       const pdfPath = buildPrivatePath("invoices", [workspaceId, pdfFilename]);
       generatedPdfPath = pdfPath;
       const relativePdfPath = `/invoices/${workspaceId}/${pdfFilename}`;
+
+      const invoiceId = newInvoiceId();
+      if (wantsRazorpayQr) {
+        const snapshot = await loadWorkspaceBillingSnapshot(workspaceId);
+        pendingQr = await prepareInvoiceQr({
+          workspaceId, invoiceId, invoiceNumber, invoiceDate, dueDate, clientName: client.name, currency: baseCurrency,
+          paidFeatures: Boolean(snapshot && canInjectGatewayPaymentLinks(snapshot)), amountRupees: netPayable, gstAmountRupees: totals.taxAmount,
+          placeOfSupply: pdfGst.placeOfSupply ?? null, supplyOverride: pdfGst.supplyOverride ?? null, profile,
+        });
+      }
 
       const pdfBytes = await generateInvoicePDF({
         profile,
@@ -112,11 +129,12 @@ export async function finalizeInvoiceFromDraft(params: {
           amount: s.amount,
         })),
         lines: toPdfLines(sanitizedServices, sanitizedSacCode || profile.defaultSacCode || null),
-        gst: toPdfGst(client, draftInput.gst),
+        gst: pdfGst,
         accentColor,
         tds,
         statement,
         ...paymentQrs,
+        razorpayQr: toRazorpayQrParams(pendingQr),
         totals,
         formattedTotal,
         baseCurrency,
@@ -131,6 +149,7 @@ export async function finalizeInvoiceFromDraft(params: {
       newInvoice = await prisma.$transaction(async (tx) => {
         const inv = await tx.invoice.create({
           data: {
+            id: invoiceId,
             workspaceId,
             invoiceNumber,
             financialYear: fy,
@@ -212,11 +231,15 @@ export async function finalizeInvoiceFromDraft(params: {
           },
         });
 
+        if (pendingQr) await saveInvoiceQr(tx, pendingQr);
+
         return inv;
       });
 
       break;
     } catch (error) {
+      await discardInvoiceQr(pendingQr);
+      pendingQr = null;
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         attempts += 1;
         if (generatedPdfPath && fs.existsSync(generatedPdfPath)) {
