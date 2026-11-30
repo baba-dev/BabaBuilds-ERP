@@ -51,10 +51,16 @@ vi.mock("@/lib/prisma", () => ({
   },
 }));
 
-import { closeActiveQrs, discardInvoiceQr, ensureInvoiceQr, prepareInvoiceQr, qrSupplyType, saveInvoiceQr } from "@/lib/razorpay-qr/service";
+import { closeActiveQrs, discardInvoiceQr, prepareInvoiceQr, qrSupplyType, saveInvoiceQr } from "@/lib/razorpay-qr/service";
 import { prisma } from "@/lib/prisma";
 
 const parsed = (over: Record<string, unknown> = {}) => ({ id: "qr_new", imageUrl: "https://rzp.io/i/x", upiUri: "upi://pay?pa=a@b&am=172.80", closeBy: new Date(Date.now() + 40 * 86_400_000), status: "active", ...over });
+
+const prep = (over: Record<string, unknown> = {}) => ({
+  workspaceId: "ws1", invoiceId: "pre_9", invoiceNumber: "INV/26-27/009", invoiceDate: new Date("2026-11-29"), dueDate: new Date(Date.now() + 7 * 86_400_000),
+  clientName: "Acme", currency: "INR", paidFeatures: true, amountRupees: 17280, gstAmountRupees: 2880, placeOfSupply: "29", supplyOverride: null as string | null,
+  profile: baseProfile(), ...over,
+});
 
 beforeEach(() => {
   redisOn = false; lockFree = true; redis.set.mockClear(); redis.del.mockClear();
@@ -63,119 +69,30 @@ beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 
-describe("ensureInvoiceQr", () => {
-  it("creates one QR for the net payable (total less TDS) and stores it", async () => {
-    const r = await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    expect(r).toMatchObject({ qrId: "qr_new", upiUri: "upi://pay?pa=a@b&am=172.80" });
-    const body = createQr.mock.calls[0][1];
-    expect(body.payment_amount).toBe(1728000); // 18,880 - 1,600 TDS
-    expect(body.tax_invoice).toMatchObject({ supply_type: "intrastate", gst_amount: 288000, business_gstin: "29ABCDE1234F1Z9" });
-    expect(qrs).toHaveLength(1);
-    expect(qrs[0]).toMatchObject({ status: "ACTIVE", amountPaise: 1728000 });
-  });
-
-  it("two concurrent calls make exactly one Razorpay call and one row", async () => {
-    const [a, b] = await Promise.all([ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" }), ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })]);
-    expect(createQr).toHaveBeenCalledTimes(1);
-    expect(qrs).toHaveLength(1);
-    expect(a?.qrId).toBe(b?.qrId);
-  });
-
-  it("reuses an unexpired ACTIVE QR for the same amount", async () => {
-    await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    createQr.mockClear();
-    expect((await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" }))?.qrId).toBe("qr_new");
-    expect(createQr).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["a USD invoice", () => { (invoice as Record<string, unknown>).currency = "USD"; }],
-    ["a non-paid plan", () => { snapshotPaid = false; }],
-    ["the switch off", () => { (profile as Record<string, unknown>).razorpayDynamicQr = false; }],
-    ["missing keys", () => { (profile as Record<string, unknown>).razorpayKeySecret = null; }],
-    ["a paid invoice", () => { (invoice as Record<string, unknown>).status = "PAID"; }],
-    ["a void invoice", () => { (invoice as Record<string, unknown>).status = "VOID"; }],
-    ["nothing left to pay", () => { (invoice as Record<string, unknown>).payments = [{ amount: dec(17280), reversedAt: null }]; }],
-    ["another workspace's invoice", () => { (invoice as Record<string, unknown>).workspaceId = "ws2"; }],
-  ])("returns null and calls Razorpay zero times for %s", async (_n, arrange) => {
-    arrange();
-    expect(await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).toBeNull();
-    expect(createQr).not.toHaveBeenCalled();
-  });
-
-  it("asks for the balance after a part payment and replaces the stale full-amount QR", async () => {
-    await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    (invoice as Record<string, unknown>).payments = [{ amount: dec(10000), reversedAt: null }];
-    createQr.mockResolvedValue(parsed({ id: "qr_balance" }));
-    const r = await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    expect(r?.qrId).toBe("qr_balance");
-    expect(createQr.mock.calls.at(-1)?.[1].payment_amount).toBe(728000);
-    expect(qrs.find((q) => q.razorpayQrId === "qr_new")?.status).toBe("CLOSED");
-    expect(closeQr).toHaveBeenCalled();
-  });
-
-  it("marks a QR past its close time EXPIRED and creates a new one", async () => {
-    await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    qrs[0].closeBy = new Date(Date.now() - 1000);
-    createQr.mockResolvedValue(parsed({ id: "qr_fresh" }));
-    expect((await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" }))?.qrId).toBe("qr_fresh");
-    expect(qrs.find((q) => q.razorpayQrId === "qr_new")?.status).toBe("EXPIRED");
-  });
-
-  it("returns null when Razorpay fails", async () => {
-    createQr.mockResolvedValue(null);
-    expect(await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).toBeNull();
-    expect(qrs).toHaveLength(0);
-  });
-
-  it("does not use a QR Razorpay gave a short life (under 24 hours): it is closed and null is returned", async () => {
-    createQr.mockResolvedValue(parsed({ closeBy: new Date(Date.now() + 2 * 3_600_000) }));
-    expect(await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).toBeNull();
-    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
-    expect(qrs).toHaveLength(0);
-  });
-
-  it("when another process won the unique index, closes the QR it just made and returns the winner's", async () => {
-    failNextCreateWithUnique = true;
-    const r = await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    expect(r?.qrId).toBe("qr_other");
-    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
-    expect(qrs.filter((q) => q.status === "ACTIVE")).toHaveLength(1);
-  });
-
-  it("never throws, even when the database does", async () => {
-    invoice = null;
-    await expect(ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).resolves.toBeNull();
-  });
-});
-
-describe("ensureInvoiceQr with Redis on", () => {
-  it("takes the lock, creates, and releases it", async () => {
-    redisOn = true;
-    await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    expect(redis.set).toHaveBeenCalledWith(expect.stringContaining("razorpay-qr"), "1", "PX", expect.any(Number), "NX");
-    expect(redis.del).toHaveBeenCalled();
-    expect(createQr).toHaveBeenCalledTimes(1);
-  });
-
-  it("when another worker holds the lock, waits for its row and creates nothing", async () => {
-    redisOn = true; lockFree = false;
-    setTimeout(() => qrs.push({ id: "q9", workspaceId: "ws1", invoiceId: "inv1", razorpayQrId: "qr_theirs", amountPaise: 1728000, upiUri: "upi://pay?pa=t@b", imagePath: null, closeBy: new Date(Date.now() + 40 * 86_400_000), status: "ACTIVE", closeReason: null, closedAt: null, lastCheckedAt: null }), 200);
-    const r = await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    expect(r?.qrId).toBe("qr_theirs");
-    expect(createQr).not.toHaveBeenCalled();
-    expect(redis.del).not.toHaveBeenCalled();
-  });
-});
-
 describe("closeActiveQrs", () => {
-  it("closes active QRs remotely and locally, and is a no-op when there are none", async () => {
-    await closeActiveQrs("inv1", "partial payment");
+  const activeRow = (): QrRow => ({ id: "q1", workspaceId: "ws1", invoiceId: "inv1", razorpayQrId: "qr_live", amountPaise: 1728000, upiUri: "upi://pay?pa=a@b", imagePath: null, closeBy: new Date(Date.now() + 30 * 86_400_000), status: "ACTIVE", closeReason: null, closedAt: null, lastCheckedAt: new Date() });
+
+  it("asks Razorpay to close the QR but never retires the row itself: the cron does the final payment poll first", async () => {
+    qrs.push(activeRow());
+    await closeActiveQrs("inv1", "payment recorded");
+    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_live");
+    expect(qrs[0].status).toBe("ACTIVE");
+    expect(qrs[0].lastCheckedAt).toBeNull(); // front of the queue for the next poll
+  });
+
+  it("still leaves the row ACTIVE when the remote close fails or there are no keys", async () => {
+    qrs.push(activeRow());
+    closeQr.mockResolvedValueOnce(false);
+    await closeActiveQrs("inv1", "invoice void");
+    expect(qrs[0].status).toBe("ACTIVE");
+    (profile as Record<string, unknown>).razorpayKeySecret = null;
+    await closeActiveQrs("inv1", "invoice void");
+    expect(qrs[0].status).toBe("ACTIVE");
+  });
+
+  it("is a no-op when there is no active QR, and never throws", async () => {
+    await expect(closeActiveQrs("inv1", "x")).resolves.toBeUndefined();
     expect(closeQr).not.toHaveBeenCalled();
-    await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    await closeActiveQrs("inv1", "partial payment");
-    expect(qrs[0]).toMatchObject({ status: "CLOSED", closeReason: "partial payment" });
-    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
   });
 });
 
@@ -220,6 +137,19 @@ describe("generation-time QR (the invoice row does not exist yet)", () => {
   });
 });
 
+describe("a QR Razorpay gave a short life", () => {
+  it("is closed and not used when close_by is under a day away", async () => {
+    createQr.mockResolvedValue(parsed({ closeBy: new Date(Date.now() + 2 * 3_600_000) }));
+    expect(await prepareInvoiceQr(prep())).toBeNull();
+    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
+  });
+  it("returns null when Razorpay fails, and never throws on a bad profile", async () => {
+    createQr.mockResolvedValue(null);
+    expect(await prepareInvoiceQr(prep())).toBeNull();
+    await expect(prepareInvoiceQr(prep({ profile: null }))).resolves.toBeNull();
+  });
+});
+
 describe("qrSupplyType", () => {
   it("is intrastate for the same state, interstate otherwise, interstate for SEZ, null when unknown", () => {
     expect(qrSupplyType("29", "29", null)).toBe("intrastate");
@@ -246,25 +176,17 @@ describe("when Razorpay returns only an image URL (no UPI string)", () => {
     expect(qrs[0]).toMatchObject({ imagePath: "/payment-qr/ws1/rzp-qr_new-ab12.png", upiUri: null });
   });
 
-  it("does the same when created lazily for an existing invoice", async () => {
-    createQr.mockResolvedValue(imageOnly());
-    downloadQrImage.mockResolvedValue("/payment-qr/ws1/rzp-qr_new-cd34.png");
-    const r = await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" });
-    expect(r).toMatchObject({ upiUri: null, imagePath: "/payment-qr/ws1/rzp-qr_new-cd34.png" });
-    expect(qrs[0].imagePath).toBe("/payment-qr/ws1/rzp-qr_new-cd34.png");
-  });
-
   it("closes the QR and returns null when the image cannot be kept", async () => {
     createQr.mockResolvedValue(imageOnly());
     downloadQrImage.mockResolvedValue(null);
-    expect(await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).toBeNull();
+    expect(await prepareInvoiceQr(prep())).toBeNull();
     expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_new");
     expect(qrs).toHaveLength(0);
   });
 
   it("closes the QR when it has neither a UPI string nor an image URL", async () => {
     createQr.mockResolvedValue(parsed({ upiUri: null, imageUrl: null }));
-    expect(await ensureInvoiceQr({ workspaceId: "ws1", invoiceId: "inv1" })).toBeNull();
+    expect(await prepareInvoiceQr(prep())).toBeNull();
     expect(downloadQrImage).not.toHaveBeenCalled();
     expect(closeQr).toHaveBeenCalled();
   });

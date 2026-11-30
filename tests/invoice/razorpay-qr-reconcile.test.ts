@@ -1,8 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Prisma } from "@prisma/client";
 
-type QrRow = { id: string; workspaceId: string; invoiceId: string; razorpayQrId: string; status: string; closeBy: Date; closeReason: string | null; closedAt: Date | null; lastCheckedAt: Date | null; createdAt: Date };
+type QrRow = { amountPaise: number; id: string; workspaceId: string; invoiceId: string; razorpayQrId: string; status: string; closeBy: Date; closeReason: string | null; closedAt: Date | null; lastCheckedAt: Date | null; createdAt: Date };
 let qrs: QrRow[] = [];
-let invoices: Record<string, { id: string; workspaceId: string; status: string }> = {};
+const dec = (n: number) => new Prisma.Decimal(n);
+type Inv = { id: string; workspaceId: string; status: string; grandTotal: Prisma.Decimal; totalAmount: Prisma.Decimal; tdsAmount: Prisma.Decimal | null; tdsRatePercent: number | null; amountReceived: Prisma.Decimal | null };
+let invoices: Record<string, Inv> = {};
+const inv = (over: Partial<Inv> = {}): Inv => ({ id: "inv1", workspaceId: "ws1", status: "PENDING", grandTotal: dec(17280), totalAmount: dec(17280), tdsAmount: null, tdsRatePercent: null, amountReceived: null, ...over });
+const addInvoiceEvent = vi.fn(async () => undefined);
 let profiles: Record<string, { razorpayKeyId: string | null; razorpayKeySecret: string | null }> = {};
 const recorded = new Map<string, { amount: number; invoiceId: string }>();
 let recordFailure: { status: number; code: string } | "throw" | null = null;
@@ -20,6 +25,7 @@ const closeQr = vi.fn(async () => true);
 
 vi.mock("@/lib/invoices/payments", () => ({ recordInvoicePayment: (...a: unknown[]) => recordInvoicePayment(...(a as [never])) }));
 vi.mock("@/lib/razorpay-qr/client", () => ({ fetchQrPayments: (...a: unknown[]) => fetchQrPayments(...a), fetchQr: (...a: unknown[]) => fetchQr(...a), closeQr: (...a: unknown[]) => closeQr(...(a as [])) }));
+vi.mock("@/lib/invoices/events", () => ({ addInvoiceEvent: (...a: unknown[]) => addInvoiceEvent(...(a as [])) }));
 vi.mock("@/lib/encryption", () => ({ decrypt: (s: string) => s.replace(/^enc:/, "") }));
 vi.mock("@/lib/prisma", () => ({
   prisma: {
@@ -34,13 +40,14 @@ vi.mock("@/lib/prisma", () => ({
 
 import { reconcileAllActiveQrs, reconcileInvoiceQrs } from "@/lib/razorpay-qr/reconcile";
 
-const row = (over: Partial<QrRow> = {}): QrRow => ({ id: "r1", workspaceId: "ws1", invoiceId: "inv1", razorpayQrId: "qr_1", status: "ACTIVE", closeBy: new Date(Date.now() + 30 * 86_400_000), closeReason: null, closedAt: null, lastCheckedAt: null, createdAt: new Date(), ...over });
+const row = (over: Partial<QrRow> = {}): QrRow => ({ amountPaise: 1728000, id: "r1", workspaceId: "ws1", invoiceId: "inv1", razorpayQrId: "qr_1", status: "ACTIVE", closeBy: new Date(Date.now() + 30 * 86_400_000), closeReason: null, closedAt: null, lastCheckedAt: null, createdAt: new Date(), ...over });
 const pay = (id: string, over: Record<string, unknown> = {}) => ({ id, amountPaise: 1728000, captured: true, status: "captured", createdAt: 1_800_000_000, ...over });
 const run = () => reconcileInvoiceQrs({ workspaceId: "ws1", invoiceId: "inv1" });
 
 beforeEach(() => {
   qrs = [row()]; recorded.clear(); recordFailure = null;
-  invoices = { inv1: { id: "inv1", workspaceId: "ws1", status: "PENDING" } };
+  invoices = { inv1: inv() };
+  addInvoiceEvent.mockClear(); closeQr.mockResolvedValue(true);
   profiles = { ws1: { razorpayKeyId: "rzp_k", razorpayKeySecret: "enc:s" } };
   recordInvoicePayment.mockClear(); fetchQrPayments.mockReset(); fetchQr.mockReset(); closeQr.mockClear();
   fetchQrPayments.mockResolvedValue([]); fetchQr.mockResolvedValue({ status: "active", closeReason: null });
@@ -85,6 +92,7 @@ describe("reconcileInvoiceQrs", () => {
     expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_1");
     expect(qrs[0]).toMatchObject({ status: "CLOSED", closeReason: "invoice void" });
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining("pay_4"));
+    expect(addInvoiceEvent).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ invoiceId: "inv1", type: "QR_PAYMENT_UNRECORDED", metadata: expect.objectContaining({ paymentId: "pay_4", code: "INVOICE_VOID" }) }));
   });
 
   it("records nothing for a payment on an already paid invoice (overpayment) and does not retry it forever", async () => {
@@ -95,6 +103,7 @@ describe("reconcileInvoiceQrs", () => {
     expect(out.unrecorded).toBe(1);
     expect(qrs[0].status).toBe("CLOSED");
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining("pay_5"));
+    expect(addInvoiceEvent).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "QR_PAYMENT_UNRECORDED", metadata: expect.objectContaining({ paymentId: "pay_5", code: "OVERPAYMENT_NOT_ALLOWED", amount: 17280 }) }));
   });
 
   it.each([
@@ -142,7 +151,7 @@ describe("reconcileInvoiceQrs", () => {
 
 describe("reconcileAllActiveQrs", () => {
   it("one invoice's failure does not stop the others", async () => {
-    invoices.inv2 = { id: "inv2", workspaceId: "ws1", status: "PENDING" };
+    invoices.inv2 = inv({ id: "inv2" });
     qrs = [row(), row({ id: "r2", invoiceId: "inv2", razorpayQrId: "qr_2" })];
     fetchQrPayments.mockImplementation(async (_k: unknown, id: string) => { if (id === "qr_1") throw new Error("boom"); return [pay("pay_9")]; });
     const out = await reconcileAllActiveQrs();
@@ -152,10 +161,81 @@ describe("reconcileAllActiveQrs", () => {
   });
 
   it("stops when its time budget is spent, leaving the rest for the next run", async () => {
-    invoices.inv2 = { id: "inv2", workspaceId: "ws1", status: "PENDING" };
+    invoices.inv2 = inv({ id: "inv2" });
     qrs = [row(), row({ id: "r2", invoiceId: "inv2", razorpayQrId: "qr_2" })];
     const out = await reconcileAllActiveQrs(200, 0);
     expect(out.invoices).toBe(0);
     expect(fetchQrPayments).not.toHaveBeenCalled();
+  });
+});
+
+describe("final review fixes", () => {
+  it("I2: closes a QR whose amount is no longer what is due (money received outside recordInvoicePayment, e.g. bank reconciliation)", async () => {
+    invoices.inv1 = inv({ status: "PARTIALLY_PAID", amountReceived: dec(5000) });
+    await run();
+    expect(closeQr).toHaveBeenCalledWith(expect.anything(), "qr_1");
+    expect(qrs[0]).toMatchObject({ status: "CLOSED", closeReason: "amount changed" });
+  });
+
+  it("I2/C1: leaves it ACTIVE, to retry, when the close fails, and keeps polling its payments", async () => {
+    invoices.inv1 = inv({ status: "PARTIALLY_PAID", amountReceived: dec(5000) });
+    closeQr.mockResolvedValue(false);
+    await run();
+    expect(qrs[0].status).toBe("ACTIVE");
+    expect(fetchQrPayments).toHaveBeenCalled();
+  });
+
+  it("I3: a QR payment equal to the QR amount on a TDS invoice is recorded as gross plus the expected withholding", async () => {
+    invoices.inv1 = inv({ grandTotal: dec(18880), totalAmount: dec(18880), tdsAmount: dec(1600), tdsRatePercent: 10 });
+    fetchQrPayments.mockResolvedValue([pay("pay_t")]);
+    await run();
+    expect(recordInvoicePayment).toHaveBeenCalledWith(expect.objectContaining({
+      amount: "18880.00", idempotencyKey: "rzp-qr:pay_t",
+      withholding: expect.objectContaining({ ratePercent: 10, amount: 1600, deductedAt: new Date(1_800_000_000 * 1000) }),
+    }));
+  });
+
+  it("I3: polling the TDS payment again sends the identical request, so a replay is idempotent", async () => {
+    invoices.inv1 = inv({ grandTotal: dec(18880), totalAmount: dec(18880), tdsAmount: dec(1600), tdsRatePercent: 10 });
+    fetchQrPayments.mockResolvedValue([pay("pay_t")]);
+    await run();
+    qrs[0].status = "ACTIVE";
+    await run();
+    expect(recordInvoicePayment.mock.calls[0][0]).toEqual(recordInvoicePayment.mock.calls[1][0]);
+  });
+
+  it("I3: a payment that is not the QR amount, or an invoice without TDS, is recorded as received with no withholding", async () => {
+    invoices.inv1 = inv({ grandTotal: dec(18880), totalAmount: dec(18880), tdsAmount: dec(1600), tdsRatePercent: 10 });
+    fetchQrPayments.mockResolvedValue([pay("pay_u", { amountPaise: 500000 })]);
+    await run();
+    expect(recordInvoicePayment).toHaveBeenLastCalledWith(expect.objectContaining({ amount: "5000.00" }));
+    expect(recordInvoicePayment.mock.calls.at(-1)?.[0]).not.toHaveProperty("withholding");
+    qrs = [row()]; invoices.inv1 = inv();
+    fetchQrPayments.mockResolvedValue([pay("pay_v")]);
+    await run();
+    expect(recordInvoicePayment.mock.calls.at(-1)?.[0]).not.toHaveProperty("withholding");
+  });
+
+  it("I4: a QR that cannot be polled (no keys, or the fetch fails) is still marked checked, so it cannot hog the queue", async () => {
+    profiles.ws1 = { razorpayKeyId: null, razorpayKeySecret: null };
+    await run();
+    expect(qrs[0].lastCheckedAt).toBeInstanceOf(Date);
+    profiles.ws1 = { razorpayKeyId: "rzp_k", razorpayKeySecret: "enc:s" };
+    qrs[0].lastCheckedAt = null;
+    fetchQrPayments.mockResolvedValue(null);
+    await run();
+    expect(qrs[0].lastCheckedAt).toBeInstanceOf(Date);
+  });
+
+  it("I4: and one that stays unreachable a day past its close time is expired", async () => {
+    qrs[0].closeBy = new Date(Date.now() - 2 * 86_400_000);
+    profiles.ws1 = { razorpayKeyId: null, razorpayKeySecret: null };
+    await run();
+    expect(qrs[0]).toMatchObject({ status: "EXPIRED", closeReason: "unreachable" });
+    qrs = [row({ closeBy: new Date(Date.now() - 2 * 86_400_000) })];
+    profiles.ws1 = { razorpayKeyId: "rzp_k", razorpayKeySecret: "enc:s" };
+    fetchQrPayments.mockResolvedValue(null);
+    await run();
+    expect(qrs[0]).toMatchObject({ status: "EXPIRED", closeReason: "unreachable" });
   });
 });

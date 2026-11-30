@@ -77,6 +77,10 @@ describe("fetchQrPayments", () => {
     expect(out?.[0]).toEqual({ id: "pay_0", amountPaise: 100000, captured: true, status: "captured", createdAt: 1800000000 });
     expect(sdk.fetchAllPayments).toHaveBeenNthCalledWith(2, "qr_1", expect.objectContaining({ count: 100, skip: 100 }));
   });
+  it("a payment that was captured and later refunded is not counted as captured", async () => {
+    sdk.fetchAllPayments.mockResolvedValueOnce({ items: [{ id: "pay_r", amount: 100, status: "refunded", captured: true, created_at: 1 }] });
+    expect((await fetchQrPayments(keys, "qr_1"))?.[0].captured).toBe(false);
+  });
   it("treats a failed or authorized-only payment as not captured and a failed call as null", async () => {
     sdk.fetchAllPayments.mockResolvedValueOnce({ items: [{ id: "pay_a", amount: 5, status: "authorized", captured: false, created_at: 1 }] });
     expect((await fetchQrPayments(keys, "qr_1"))?.[0].captured).toBe(false);

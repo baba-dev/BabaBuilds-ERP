@@ -74,6 +74,8 @@ A dynamic QR is a single-use Razorpay UPI QR for the exact amount due. Pay-Fast 
 
 How it behaves:
 - The amount is the net payable (after expected TDS), or the balance for a part-paid invoice.
+- If the client pays exactly that net amount on an invoice with TDS, the invoice is recorded as settled: the payment is entered at the full invoice amount together with the expected TDS as withholding, the same way you would enter it by hand. Check it against your TDS certificates later.
+- If a QR payment cannot be recorded (for example the invoice was already paid another way), a note appears on the invoice's timeline so you can refund it or record it yourself.
 - It closes after one payment, after any payment you record yourself, and if the invoice is voided, so it can never be paid twice.
 - The payment is picked up by the same 15 minute sync that checks payment links, so it can take up to about 15 minutes to appear.
 - QR codes expire. The PDF prints the date, and the payment link stays on the invoice as a fallback that does not expire with the QR.

@@ -3,25 +3,12 @@ import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { decrypt } from "@/lib/encryption";
-import { canInjectGatewayPaymentLinks, loadWorkspaceBillingSnapshot } from "@/lib/entitlements";
-import { effectiveTotal } from "@/lib/invoices/serialize";
-import { getRedisClient } from "@/lib/redis/client";
-import { loadRedisConfig, redisKey } from "@/lib/redis/config";
 import { closeQr, createQr, type QrKeys } from "@/lib/razorpay-qr/client";
 import { downloadQrImage } from "@/lib/razorpay-qr/image";
 import { buildQrCreateBody, closeByFor, toPaise } from "@/lib/razorpay-qr/request";
 
-export type EnsuredQr = { qrId: string; upiUri: string | null; imagePath: string | null; closeBy: Date };
-
 /** A QR that Razorpay gives less than this to live is useless on a PDF that is read days later. */
 const MIN_USEFUL_LIFE_MS = 24 * 3_600_000;
-const LOCK_PX = 15_000;
-const LOCK_WAIT_MS = 3_000;
-const LOCK_POLL_MS = 150;
-
-const inflight = new Map<string, Promise<EnsuredQr | null>>();
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 type ProfileKeys = { razorpayKeyId?: string | null; razorpayKeySecret?: string | null };
 
 export function keysFromProfile(profile: ProfileKeys | null): QrKeys | null {
@@ -121,118 +108,12 @@ export async function discardInvoiceQr(pending: PendingQr | null): Promise<void>
 
 export const newInvoiceId = (): string => randomUUID();
 
-const toEnsured = (row: { razorpayQrId: string; upiUri: string | null; imagePath: string | null; closeBy: Date }): EnsuredQr =>
-  ({ qrId: row.razorpayQrId, upiUri: row.upiUri, imagePath: row.imagePath, closeBy: row.closeBy });
-
 /**
- * Returns a live, fixed-amount Razorpay UPI QR for the invoice, creating one only when needed. Never throws; null means "no
- * dynamic QR, use the payment link and UPI QRs". Concurrent callers share one creation (in-process, a short Redis lock when
- * Redis is on, and a partial unique index in the database as the backstop).
+ * Asks Razorpay to close every ACTIVE QR of an invoice (after a payment was recorded, or a void). It deliberately does NOT retire
+ * the rows: a customer may have paid the QR moments before, and the close may even fail. The rows stay ACTIVE and are moved to the
+ * front of the polling queue, so the next sync-payments run makes the FINAL payment poll and retires each row itself (paid, invoice
+ * void, closed). Best effort, never throws.
  */
-export function ensureInvoiceQr(args: { workspaceId: string; invoiceId: string }): Promise<EnsuredQr | null> {
-  const running = inflight.get(args.invoiceId);
-  if (running) return running;
-  const work = doEnsure(args).catch((err: unknown) => {
-    console.error("[razorpay-qr] ensure failed (non-fatal):", err instanceof Error ? err.message.slice(0, 200) : "error");
-    return null;
-  }).finally(() => inflight.delete(args.invoiceId));
-  inflight.set(args.invoiceId, work);
-  return work;
-}
-
-async function doEnsure({ workspaceId, invoiceId }: { workspaceId: string; invoiceId: string }): Promise<EnsuredQr | null> {
-  const invoice = await prisma.invoice.findFirst({
-    where: { id: invoiceId, workspaceId },
-    select: {
-      id: true, workspaceId: true, invoiceNumber: true, invoiceDate: true, dueDate: true, status: true, currency: true,
-      grandTotal: true, totalAmount: true, tdsAmount: true, taxAmount: true, gstPlaceOfSupply: true, gstSupplyOverride: true, clientName: true,
-      payments: { select: { amount: true, reversedAt: true } },
-    },
-  });
-  if (!invoice || invoice.currency !== "INR" || invoice.status === "VOID" || invoice.status === "PAID") return null;
-
-  const profile = await prisma.businessProfile.findUnique({
-    where: { workspaceId },
-    select: { razorpayDynamicQr: true, razorpayKeyId: true, razorpayKeySecret: true, gstin: true, gstStateCode: true },
-  });
-  const keys = keysFromProfile(profile);
-  if (!profile?.razorpayDynamicQr || !keys) return null;
-  const snapshot = await loadWorkspaceBillingSnapshot(workspaceId);
-  if (!snapshot || !canInjectGatewayPaymentLinks(snapshot)) return null;
-
-  const received = invoice.payments.filter((p) => !p.reversedAt).reduce((sum, p) => sum.plus(p.amount), new Prisma.Decimal(0));
-  const toCollect = effectiveTotal(invoice).minus(invoice.tdsAmount ?? 0).minus(received);
-  if (toCollect.lte(0.004)) return null;
-  const amountRupees = toCollect.toDecimalPlaces(2).toNumber();
-  const now = new Date();
-
-  const reuse = await settleExisting(invoiceId, toPaise(amountRupees), keys, now);
-  if (reuse) return reuse;
-
-  const config = loadRedisConfig();
-  const lockKey = redisKey(config, "lock", "razorpay-qr", invoiceId);
-  let client: Awaited<ReturnType<typeof getRedisClient>> = null;
-  let lockHeld = false;
-  if (config.enabled && config.features.cache) {
-    try {
-      client = await getRedisClient("dataCache", config);
-      if (client) {
-        lockHeld = (await client.set(lockKey, "1", "PX", LOCK_PX, "NX")) === "OK";
-        if (!lockHeld) {
-          // Another worker is creating this QR: wait for its row instead of creating a second one.
-          const deadline = Date.now() + LOCK_WAIT_MS;
-          while (Date.now() < deadline) {
-            await sleep(LOCK_POLL_MS);
-            const row = await prisma.invoiceRazorpayQr.findFirst({ where: { invoiceId, status: "ACTIVE" } });
-            if (row) return toEnsured(row);
-          }
-        }
-      }
-    } catch { client = null; lockHeld = false; }
-  }
-
-  try {
-    const created = await createValidatedQr({
-      keys, workspaceId, invoiceId, invoiceNumber: invoice.invoiceNumber, invoiceDate: invoice.invoiceDate, dueDate: invoice.dueDate ?? invoice.invoiceDate,
-      clientName: invoice.clientName, amountRupees, gstAmountRupees: Number(invoice.taxAmount ?? 0), businessGstin: profile.gstin ?? null,
-      supply: qrSupplyType(profile.gstStateCode, invoice.gstPlaceOfSupply, invoice.gstSupplyOverride), now,
-    });
-    if (!created) return null;
-
-    try {
-      const row = await prisma.invoiceRazorpayQr.create({ data: rowData(created) });
-      return toEnsured(row);
-    } catch (err) {
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-        // Someone else created the ACTIVE QR first. Ours would never be paid into the books: close it.
-        await closeQr(keys, created.razorpayQrId);
-        const winner = await prisma.invoiceRazorpayQr.findFirst({ where: { invoiceId, status: "ACTIVE" } });
-        return winner ? toEnsured(winner) : null;
-      }
-      throw err;
-    }
-  } finally {
-    if (client && lockHeld) await client.del(lockKey).catch(() => undefined);
-  }
-}
-
-/** Returns the ACTIVE row if it is still right (live and for the current amount); otherwise retires it and returns null. */
-async function settleExisting(invoiceId: string, amountPaise: number, keys: QrKeys, now: Date): Promise<EnsuredQr | null> {
-  const active = await prisma.invoiceRazorpayQr.findFirst({ where: { invoiceId, status: "ACTIVE" } });
-  if (!active) return null;
-  if (active.closeBy.getTime() <= now.getTime()) {
-    await prisma.invoiceRazorpayQr.updateMany({ where: { id: active.id }, data: { status: "EXPIRED", closedAt: now, closeReason: "expired" } });
-    return null;
-  }
-  if (active.amountPaise !== amountPaise) {
-    await closeQr(keys, active.razorpayQrId);
-    await prisma.invoiceRazorpayQr.updateMany({ where: { id: active.id }, data: { status: "CLOSED", closedAt: now, closeReason: "amount changed" } });
-    return null;
-  }
-  return toEnsured(active);
-}
-
-/** Closes every ACTIVE QR of an invoice at Razorpay and locally (after a part payment or a void). Best effort, never throws. */
 export async function closeActiveQrs(invoiceId: string, reason: string): Promise<void> {
   try {
     const rows = await prisma.invoiceRazorpayQr.findMany({ where: { invoiceId, status: "ACTIVE" } });
@@ -241,8 +122,9 @@ export async function closeActiveQrs(invoiceId: string, reason: string): Promise
     const keys = keysFromProfile(profile);
     for (const row of rows) {
       if (keys) await closeQr(keys, row.razorpayQrId);
-      await prisma.invoiceRazorpayQr.updateMany({ where: { id: row.id }, data: { status: "CLOSED", closedAt: new Date(), closeReason: reason } });
+      await prisma.invoiceRazorpayQr.updateMany({ where: { id: row.id }, data: { lastCheckedAt: null } });
     }
+    void reason; // kept for callers' intent and future audit; the retiring poll records the final reason
   } catch (err) {
     console.error("[razorpay-qr] closeActiveQrs failed (non-fatal):", err instanceof Error ? err.message.slice(0, 200) : "error");
   }

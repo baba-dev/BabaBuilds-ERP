@@ -67,7 +67,7 @@ export async function fetchQrPayments(keys: QrKeys, qrId: string, sinceUnix?: nu
     for (const item of raw.items as Array<Record<string, unknown>>) {
       if (typeof item.id !== "string" || typeof item.amount !== "number") continue;
       const status = typeof item.status === "string" ? item.status : "";
-      out.push({ id: item.id, amountPaise: item.amount, captured: item.captured === true || status === "captured", status, createdAt: typeof item.created_at === "number" ? item.created_at : 0 });
+      out.push({ id: item.id, amountPaise: item.amount, captured: status === "captured", status, createdAt: typeof item.created_at === "number" ? item.created_at : 0 });
     }
     if (raw.items.length < PAGE) break;
   }
