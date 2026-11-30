@@ -148,10 +148,19 @@ jobs:
           persist-credentials: false
 
       - name: Download verified native ARM64 candidate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: erp-arm64-${{ needs.provenance.outputs.sha }}
           path: erp-release
+          digest-mismatch: error
+          skip-decompress: false
+
+      - name: Verify downloaded release before any VPS transfer
+        run: |
+          python3 ops/erp-release/package.py verify \
+            --archive erp-release/erp-release.tar.gz \
+            --manifest erp-release/manifest.json \
+            --sha "$DEPLOY_SHA"
 
       - name: Recheck that candidate still matches latest main
         uses: actions/github-script@v7
