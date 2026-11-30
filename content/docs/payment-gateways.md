@@ -7,7 +7,7 @@ tags: ["Stripe", "Razorpay", "Payments", "Invoice payments", "gateway"]
 icon: "CreditCard"
 estimatedMinutes: 9
 isFeatured: true
-dateModified: "2026-11-21"
+dateModified: "2026-11-29"
 ---
 
 # Connecting Razorpay & Stripe
@@ -63,6 +63,23 @@ If you started from pricing, your signup path now keeps plan intent (`/signup?pl
 - Remove keys immediately if compromised
 
 ---
+
+## Razorpay dynamic QR (optional)
+
+A dynamic QR is a single-use Razorpay UPI QR for the exact amount due. Pay-Fast and the 80mm receipt print it as the main QR, with a "valid until" date, and the payment is found and recorded on the invoice for you.
+
+1. Save your Razorpay key id and secret above.
+2. Ask Razorpay Support to enable **QR Codes** on your account (it is a per-account feature). Without it, invoices simply keep using the payment link and UPI QRs.
+3. Turn on **Razorpay dynamic QR** in this section and save.
+
+How it behaves:
+- The amount is the net payable (after expected TDS), or the balance for a part-paid invoice.
+- If the client pays exactly that net amount on an invoice with TDS, the invoice is recorded as settled: the payment is entered at the full invoice amount together with the expected TDS as withholding, the same way you would enter it by hand. Check it against your TDS certificates later.
+- If a QR payment cannot be recorded (for example the invoice was already paid another way), a note appears on the invoice's timeline so you can refund it or record it yourself.
+- It closes after one payment, after any payment you record yourself, and if the invoice is voided, so it can never be paid twice.
+- The payment is picked up by the same 15 minute sync that checks payment links, so it can take up to about 15 minutes to appear.
+- QR codes expire. The PDF prints the date, and the payment link stays on the invoice as a fallback that does not expire with the QR.
+- If anything goes wrong creating the QR, the invoice is still generated normally.
 
 ## Payment links and TDS
 

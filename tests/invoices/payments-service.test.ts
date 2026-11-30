@@ -8,12 +8,14 @@ const mocks = vi.hoisted(() => ({
   },
   tx: {
     invoicePayment: { findFirst: vi.fn(), update: vi.fn(), aggregate: vi.fn(), create: vi.fn() },
-    invoice: { findFirst: vi.fn(), update: vi.fn() },
+    invoice: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findUniqueOrThrow: vi.fn() },
     invoiceEvent: { create: vi.fn() },
   },
 }));
 
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
+const closeActiveQrs = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock("@/lib/razorpay-qr/service", () => ({ closeActiveQrs }));
 vi.mock("@/lib/dashboard-cache", () => ({ invalidateDashboardCacheForWorkspace: vi.fn(), noteDashboardCacheIncident: vi.fn() }));
 vi.mock("@/lib/notifications/dispatcher", () => ({ dispatchNotification: vi.fn(async () => undefined) }));
 vi.mock("@/lib/invoice/pdf-stamp", () => ({ applyInvoiceStatusStamp: vi.fn(), getInvoiceStampDescriptor: vi.fn(() => null) }));
@@ -92,6 +94,41 @@ describe("recordInvoicePayment", () => {
       expect.any(Function),
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 },
     );
+  });
+});
+
+describe("recordInvoicePayment closes the invoice's Razorpay QR", () => {
+  const pending = { id: "inv_1", workspaceId: "ws_1", status: "PENDING", grandTotal: new Prisma.Decimal(1000), totalAmount: new Prisma.Decimal(1000), amountReceived: new Prisma.Decimal(0), dateReceived: null, createdAt: new Date() };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.prisma.$transaction.mockImplementation(async (cb: (tx: typeof mocks.tx) => unknown) => cb(mocks.tx));
+    mocks.prisma.invoicePayment.findUnique.mockResolvedValue(null);
+    mocks.tx.invoice.findFirst.mockResolvedValue(pending);
+    mocks.tx.invoicePayment.aggregate.mockResolvedValue({ _sum: { amount: new Prisma.Decimal(0) } });
+    mocks.tx.invoicePayment.create.mockResolvedValue({ id: "pay_1" });
+    mocks.tx.invoice.updateMany.mockResolvedValue({ count: 1 });
+    mocks.tx.invoice.findUniqueOrThrow.mockResolvedValue({ ...pending, status: "PARTIALLY_PAID" });
+  });
+
+  it("after a part payment, so a stale full-amount QR is never shown or paid again", async () => {
+    const r = await recordInvoicePayment({ ...base, amount: 400, idempotencyKey: "key-12345678" });
+    expect(r).toMatchObject({ ok: true, replayed: false });
+    expect(closeActiveQrs).toHaveBeenCalledWith("inv_1", "payment recorded");
+  });
+
+  it("not for a replay, a refused payment, or a payment that could not be saved", async () => {
+    mocks.prisma.invoicePayment.findUnique.mockResolvedValue({ id: "pay_1", invoiceId: "inv_1", amount: new Prisma.Decimal(400), invoice: { status: "PARTIALLY_PAID" } });
+    await recordInvoicePayment({ ...base, amount: 400, idempotencyKey: "key-12345678" });
+    mocks.prisma.invoicePayment.findUnique.mockResolvedValue(null);
+    mocks.tx.invoice.findFirst.mockResolvedValue({ ...pending, status: "VOID" });
+    await recordInvoicePayment({ ...base, amount: 400, idempotencyKey: "key-87654321" });
+    expect(closeActiveQrs).not.toHaveBeenCalled();
+  });
+
+  it("never fails the payment when closing the QR fails", async () => {
+    closeActiveQrs.mockRejectedValueOnce(new Error("redis down"));
+    const r = await recordInvoicePayment({ ...base, amount: 400, idempotencyKey: "key-12345678" });
+    expect(r).toMatchObject({ ok: true });
   });
 });
 

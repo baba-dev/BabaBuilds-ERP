@@ -67,6 +67,7 @@ export function buildSectionUpdate(section: SettingsSectionKey, v: Values, exist
       if (has("razorpayKeyId")) set("razorpayKeyId", v.razorpayKeyId || null);
       if (has("stripePublishableKey")) set("stripePublishableKey", v.stripePublishableKey || null);
       if (v.defaultGateway) set("defaultGateway", v.defaultGateway);
+      if (typeof v.razorpayDynamicQr === "boolean") set("razorpayDynamicQr", v.razorpayDynamicQr);
       break;
     case "shop":
       set("shopEnabled", v.shopEnabled);

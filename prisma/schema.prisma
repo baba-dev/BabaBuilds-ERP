@@ -670,6 +670,7 @@ model Workspace {
   investments                     Investment[]
   serviceTemplates                ServiceTemplate[]
   paymentQrImages                 PaymentQrImage[]
+  invoiceRazorpayQrs              InvoiceRazorpayQr[]
   proposals                       Proposal[]
   proposalConversions             ProposalConversion[]
   billingMilestones               BillingMilestone[]
@@ -1502,6 +1503,7 @@ model BusinessProfile {
   invoiceAccentColor String? // workspace default brand colour for invoices, #RRGGBB
   upiVpa             String? // UPI ID shown as a pay-now QR on invoices, e.g. shop@okhdfc
   upiPayeeName       String? // name shown to the payer in their UPI app
+  razorpayDynamicQr  Boolean @default(false) // create a fixed-amount Razorpay UPI QR per invoice (QR Codes must be enabled on the Razorpay account)
   invoicePrefix String? @default("INV")
   invoiceTermsDays Int @default(7) // default payment terms: due date = invoice date + this many days
 
@@ -1716,6 +1718,7 @@ model Invoice {
   // Set once stock for product lines has been deducted (at issue, or legacy: at payment). Guards double-deduction.
   stockCommittedAt DateTime?
   payments       InvoicePayment[]
+  razorpayQrs    InvoiceRazorpayQr[]
   events         InvoiceEvent[]
   creditNotes    CreditNote[]
 
@@ -5708,4 +5711,29 @@ model PaymentQrImage {
   createdAt   DateTime  @default(now())
 
   @@index([workspaceId, sortOrder])
+}
+
+/// A fixed-amount, single-use Razorpay UPI QR created for one invoice. An invoice has several over time (a part payment closes the
+/// old one and the next needs a new one for the balance). At most one is ACTIVE per invoice: that is enforced by the partial
+/// unique index "InvoiceRazorpayQr_one_active_per_invoice" in the migration, which Prisma cannot express.
+model InvoiceRazorpayQr {
+  id            String    @id @default(cuid())
+  workspaceId   String
+  workspace     Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invoiceId     String
+  invoice       Invoice   @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  razorpayQrId  String    @unique
+  amountPaise   Int
+  upiUri        String? // the upi://pay string when Razorpay returns it
+  imagePath     String? // private PNG copy when only image_url was returned
+  closeBy       DateTime
+  status        String    @default("ACTIVE") // ACTIVE | PAID | CLOSED | EXPIRED
+  closeReason   String?
+  lastCheckedAt DateTime?
+  createdAt     DateTime  @default(now())
+  closedAt      DateTime?
+
+  @@index([invoiceId, status])
+  @@index([status, closeBy])
+  @@index([workspaceId])
 }

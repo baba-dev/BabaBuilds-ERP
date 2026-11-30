@@ -104,7 +104,8 @@ function buildRequestHash(payload: unknown): string {
 
 import { GenerateInvoiceSchema } from '@/lib/invoice/generate-schema';
 import { snapshotGstFields } from '@/lib/gst/source';
-import { designUsesPaymentQrs, toPdfGst, toPdfLines, toPdfPaymentQrs } from '@/lib/invoice/pdf-params';
+import { designUsesPaymentQrs, toPdfGst, toPdfLines, toPdfPaymentQrs, toRazorpayQrParams } from '@/lib/invoice/pdf-params';
+import { discardInvoiceQr, newInvoiceId, prepareInvoiceQr, saveInvoiceQr, type PendingQr } from '@/lib/razorpay-qr/service';
 import { loadPaymentQrImages } from '@/lib/invoice/payment-qr-loader';
 import { loadClientStatement } from '@/lib/invoice/statement-loader';
 import { computeTds, netPayable as netPayableOf, normalizeTdsSection } from '@/lib/invoice/tds';
@@ -407,6 +408,10 @@ export async function POST(request: Request) {
     let newInvoice;
     let attempts = 0;
     const MAX_ATTEMPTS = 5;
+    // A Razorpay QR created for the current attempt, before the invoice row exists. Closed again if the invoice is not saved.
+    let pendingQr: PendingQr | null = null;
+    const wantsRazorpayQr = designUsesPaymentQrs(profile.invoiceTheme) && Boolean(profile.razorpayDynamicQr);
+    const pdfGst = toPdfGst(client, body.gst);
 
     let finalPdfFilename = "";
     let finalPdfPath = "";
@@ -557,6 +562,16 @@ export async function POST(request: Request) {
         }
         // ──────────────────────────────────────────────────────────────────────
 
+        // The invoice row does not exist yet (the PDF is drawn first), so the Razorpay QR is made against a pre-generated id.
+        const invoiceId = newInvoiceId();
+        if (wantsRazorpayQr) {
+          pendingQr = await prepareInvoiceQr({
+            workspaceId, invoiceId, invoiceNumber, invoiceDate, dueDate: invoiceDueDate, clientName: client.name, currency: baseCurrency,
+            paidFeatures, amountRupees: netPayable, gstAmountRupees: totals.taxAmount,
+            placeOfSupply: pdfGst.placeOfSupply ?? null, supplyOverride: pdfGst.supplyOverride ?? null, profile,
+          });
+        }
+
         // --- PDF GENERATION ENGINE ---
         // Only the Statement design shows client history, so only it pays for the query.
         const paymentQrs = designUsesPaymentQrs(profile.invoiceTheme) ? toPdfPaymentQrs(profile, await loadPaymentQrImages(workspaceId)) : {};
@@ -586,11 +601,12 @@ export async function POST(request: Request) {
             sacCode: s.sacCode || sacCode || profile.defaultSacCode || null,
           })),
           lines: toPdfLines(sanitizedServices, (typeof sacCode === 'string' ? sacCode : null) || profile.defaultSacCode || null),
-          gst: toPdfGst(client, body.gst),
+          gst: pdfGst,
           accentColor: body.accentColor ?? null,
           tds: tdsResult ? { section: normalizeTdsSection(body.tds?.section), ratePercent: tdsResult.ratePercent, amount: tdsResult.amount } : null,
           statement,
           ...paymentQrs,
+          razorpayQr: toRazorpayQrParams(pendingQr),
           totals,
           formattedTotal,
           baseCurrency,
@@ -615,6 +631,7 @@ export async function POST(request: Request) {
         newInvoice = await prisma.$transaction(async (tx) => {
           const inv = await tx.invoice.create({
             data: {
+              id: invoiceId,
               workspaceId,
               invoiceNumber,
               financialYear: fy,
@@ -699,6 +716,8 @@ export async function POST(request: Request) {
             },
           });
 
+          if (pendingQr) await saveInvoiceQr(tx, pendingQr);
+
           return inv;
         });
         createdInvoiceId = newInvoice.id;
@@ -706,6 +725,8 @@ export async function POST(request: Request) {
         break;
 
       } catch (err) {
+        await discardInvoiceQr(pendingQr);
+        pendingQr = null;
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
           attempts++;
           console.warn(`Sequence collision on attempt ${attempts}. Retrying...`);
