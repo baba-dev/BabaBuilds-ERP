@@ -5,11 +5,53 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    open-pull-requests-limit: 5
+    # Enough slots for independent lanes plus outstanding major updates.
+    open-pull-requests-limit: 15
     groups:
-      # One PR per week for low-risk bumps; majors stay separate for review.
-      minor-and-patch:
+      # Version updates only. Security updates remain independent; never ignore
+      # a protected package just because its upgrade needs explicit review.
+      next-framework:
+        applies-to: version-updates
+        patterns: ["next", "eslint-config-next"]
         update-types: [minor, patch]
+      pwa-runtime:
+        applies-to: version-updates
+        patterns: ["@serwist/*", "serwist"]
+        update-types: [minor, patch]
+      prisma-runtime:
+        applies-to: version-updates
+        patterns: ["prisma", "@prisma/client", "@prisma/adapter-pg"]
+        update-types: [minor, patch]
+      react-runtime:
+        applies-to: version-updates
+        patterns: ["react", "react-dom"]
+        update-types: [minor, patch]
+      rich-text-editor:
+        applies-to: version-updates
+        patterns: ["@tiptap/*"]
+        update-types: [minor, patch]
+      email-transport:
+        applies-to: version-updates
+        patterns: ["nodemailer", "@types/nodemailer"]
+        update-types: [minor, patch]
+      styling-toolchain:
+        applies-to: version-updates
+        patterns: ["tailwindcss", "@tailwindcss/postcss", "tailwind-merge", "shadcn"]
+        update-types: [minor, patch]
+      dashboard-ui:
+        applies-to: version-updates
+        patterns: ["react-hook-form", "recharts"]
+        update-types: [minor, patch]
+      test-toolchain:
+        applies-to: version-updates
+        patterns: ["@playwright/test", "vitest"]
+        update-types: [minor, patch]
+      type-definitions:
+        applies-to: version-updates
+        patterns: ["@types/node", "@types/react", "@types/react-dom"]
+        update-types: [minor, patch]
+      # Auth, sanitizers, parsers, Redis, localization and all other packages
+      # deliberately remain standalone. Major updates also remain standalone.
     labels: [dependencies]
 
   - package-ecosystem: github-actions
