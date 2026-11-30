@@ -6745,7 +6745,9 @@
       "stripeHint": "Starts with pk_live_.",
       "stripeSecret": "Stripe secret key",
       "default": "Default gateway",
-      "defaultHint": "Used for new payment links."
+      "defaultHint": "Used for new payment links.",
+      "dynamicQr": "Razorpay dynamic QR",
+      "dynamicQrHint": "Adds a fixed-amount UPI QR to each Pay-Fast invoice and records the payment automatically. QR Codes must be enabled on your Razorpay account; if not, invoices simply use the payment link."
     },
     "shop": {
       "enable": "Public online shop",

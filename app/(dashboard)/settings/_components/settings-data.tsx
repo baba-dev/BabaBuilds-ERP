@@ -13,7 +13,7 @@ export type SettingsData = {
   primaryBankAccount?: { accountNumberDisplay?: string | null; maskedAccountNumber?: string | null } | null;
   logoUrl?: string | null; signatureUrl?: string | null; locale?: string; countryCode?: string;
   smtpHost?: string | null; smtpPort?: number | null; smtpUser?: string | null; smtpFromEmail?: string | null; hasSmtpPassword?: boolean;
-  razorpayKeyId?: string | null; stripePublishableKey?: string | null; defaultGateway?: string | null; hasRazorpayKeySecret?: boolean; hasStripeSecretKey?: boolean;
+  razorpayKeyId?: string | null; razorpayDynamicQr?: boolean; stripePublishableKey?: string | null; defaultGateway?: string | null; hasRazorpayKeySecret?: boolean; hasStripeSecretKey?: boolean;
   hasGroqApiKey?: boolean;
   shopEnabled?: boolean; shopSlug?: string | null; shopTagline?: string | null; shopAccentColor?: string | null;
   gstRemindersEnabled?: boolean; gstRegistrationType?: string;

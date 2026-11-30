@@ -118,6 +118,8 @@ export interface PDFParams {
   upi?: { vpa: string; payeeName?: string | null } | null;
   /** Uploaded static QR images (no amount); at most three UPI/uploaded QRs are shown together. */
   staticQrs?: Array<{ label: string; imagePath: string }>;
+  /** A Razorpay fixed-amount UPI QR created for this invoice: the UPI string (or a private image) and when it stops working. */
+  razorpayQr?: { uri: string | null; imagePath: string | null; amountRupees: number; validUntil: Date } | null;
 }
 
 type InvoiceAddress = {
@@ -150,7 +152,8 @@ export type InvoicePaymentView = {
 export type InvoiceQrSource =
   | { kind: "PAYMENT_LINK"; url: string; label: string }
   | { kind: "UPI"; uri: string; label: string; vpa: string }
-  | { kind: "STATIC_IMAGE"; imagePath: string; label: string };
+  | { kind: "STATIC_IMAGE"; imagePath: string; label: string }
+  | { kind: "RAZORPAY_QR"; uri: string | null; imagePath: string | null; label: string; validUntil: Date };
 
 /** UPI and uploaded QRs shown together, after the payment link. */
 export const MAX_UPI_AND_STATIC_QRS = 3;
@@ -296,6 +299,7 @@ export const buildInvoiceViewModel = ({
   statement: statementArg,
   upi: upiArg,
   staticQrs: staticQrsArg,
+  razorpayQr: razorpayQrArg,
 }: PDFParams): InvoiceViewModel => {
   const billingSnapshot = {
     planTier: profile.workspace?.planTier,
@@ -375,6 +379,9 @@ export const buildInvoiceViewModel = ({
   const upiVpa = normalizeUpiVpa(upiArg?.vpa);
   const upiUri = canCollectInIndia && upiVpa ? buildUpiUri({ vpa: upiVpa, payeeName: upiArg?.payeeName, amount: amountToCollect, note: invoiceNumber }) : null;
   const paymentQrs: InvoiceQrSource[] = [];
+  // The Razorpay QR is for one exact amount and one validity window, so it is offered only while both still hold.
+  const rzpQr = razorpayQrArg && canCollectInIndia && (razorpayQrArg.uri || razorpayQrArg.imagePath) && Math.abs(razorpayQrArg.amountRupees - amountToCollect) < 0.005 && razorpayQrArg.validUntil.getTime() > Date.now() ? razorpayQrArg : null;
+  if (rzpQr) paymentQrs.push({ kind: "RAZORPAY_QR", uri: rzpQr.uri, imagePath: rzpQr.imagePath, label: "Pay now", validUntil: rzpQr.validUntil });
   if (normalizedPaymentLink) paymentQrs.push({ kind: "PAYMENT_LINK", url: normalizedPaymentLink, label: "Pay online" });
   if (upiUri && upiVpa) paymentQrs.push({ kind: "UPI", uri: upiUri, label: "UPI", vpa: upiVpa });
   if (canCollectInIndia) {

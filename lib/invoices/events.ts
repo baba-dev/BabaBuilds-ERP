@@ -10,7 +10,8 @@ export type InvoiceEventType =
   | "PAYMENT_REVERSED"
   | "VOIDED"
   | "STOCK_COMMITTED"
-  | "STOCK_RESTORED";
+  | "STOCK_RESTORED"
+  | "QR_PAYMENT_UNRECORDED";
 
 /** Append-only timeline entry. Never throws into the caller's business flow when used outside a transaction. */
 export async function addInvoiceEvent(

@@ -119,3 +119,82 @@ describe("Receipt with payment QRs", () => {
     expect(missing.text).not.toContain("Enter ₹");
   });
 });
+
+describe("Razorpay dynamic QR source", () => {
+  const kinds = (key: string) => vmOf(key).paymentQrs.map((s) => s.kind);
+
+  it("comes first, ahead of the payment link and UPI", () => {
+    expect(kinds("razorpayQr")).toEqual(["RAZORPAY_QR", "PAYMENT_LINK", "UPI"]);
+    const first = vmOf("razorpayQr").paymentQrs[0];
+    expect(first).toMatchObject({ kind: "RAZORPAY_QR", label: "Pay now" });
+    expect(first.kind === "RAZORPAY_QR" && first.uri).toContain("am=18880.00");
+  });
+
+  it("is used when its amount is the net payable (TDS) or the balance due (part paid)", () => {
+    expect(kinds("razorpayQrTds")).toEqual(["RAZORPAY_QR"]);
+    expect(kinds("razorpayQrPartial")).toEqual(["RAZORPAY_QR"]);
+  });
+
+  it("is never offered for the wrong amount, once expired, or on a paid invoice", () => {
+    expect(kinds("razorpayQrWrongAmount")).toEqual(["PAYMENT_LINK"]);
+    expect(kinds("razorpayQrExpired")).toEqual(["PAYMENT_LINK"]);
+    expect(kinds("razorpayQrPaid")).toEqual([]);
+  });
+});
+
+describe("Pay-Fast with the Razorpay dynamic QR", () => {
+  it("makes it the main QR, prints the valid-until date, and moves the link to More ways to pay", async () => {
+    const { text, bytes } = await renderFixture("razorpayQr", "DESIGN_4");
+    for (const word of ["SCAN TO PAY", "Valid until 31 Jan 2099", "MORE WAYS TO PAY", "Pay online"]) expect(text).toContain(word);
+    const plain = await renderFixture("unpaidWithLink", "DESIGN_4");
+    expect((await countRects(bytes)) - (await countRects(plain.bytes))).toBeGreaterThan(20);
+  });
+
+  it("works with no other source and shows the TDS net amount", async () => {
+    const { text } = await renderFixture("razorpayQrTds", "DESIGN_4");
+    expect(text).toContain("SCAN TO PAY");
+    expect(text).toContain("Valid until 31 Jan 2099");
+    expect(text).toContain("₹17,280.00");
+    expect(text).not.toContain("MORE WAYS TO PAY");
+  });
+
+  it("falls back to the payment link when the QR is for the wrong amount or expired, and shows nothing when paid", async () => {
+    for (const key of ["razorpayQrWrongAmount", "razorpayQrExpired"]) {
+      const { text } = await renderFixture(key, "DESIGN_4");
+      expect(text).not.toContain("Valid until");
+      expect(text).toContain("SCAN TO PAY");
+    }
+    const paid = await renderFixture("razorpayQrPaid", "DESIGN_4");
+    expect(paid.text).not.toContain("SCAN TO PAY");
+    expect(paid.text).not.toContain("Valid until");
+  });
+});
+
+describe("Razorpay QR that is an image (account without the UPI string)", () => {
+  it("draws the stored image as the main QR on Pay-Fast and shows the valid-until date", async () => {
+    const { text, bytes } = await renderFixture("razorpayQrImage", "DESIGN_4");
+    expect(text).toContain("SCAN TO PAY");
+    expect(text).toContain("Valid until 31 Jan 2099");
+    expect(await hasImage(bytes)).toBe(true);
+  });
+
+  it("falls back to bank details when the stored image file is missing", async () => {
+    const { text } = await renderFixture("razorpayQrImage", "DESIGN_4");
+    expect(text).not.toContain("PAY BY BANK TRANSFER");
+    await fs.rm(path.join(root, "payment-qr", FIXTURE_QR_DIR_WORKSPACE, "paytm.png"));
+    const gone = await renderFixture("razorpayQrImage", "DESIGN_4");
+    expect(gone.text).toContain("PAY BY BANK TRANSFER");
+    expect(gone.text).not.toContain("Valid until");
+    const png = await sharp({ create: { width: 160, height: 160, channels: 3, background: "#ffffff" } }).png().toBuffer();
+    await fs.writeFile(path.join(root, "payment-qr", FIXTURE_QR_DIR_WORKSPACE, "paytm.png"), png);
+  });
+});
+
+describe("Receipt with the Razorpay dynamic QR", () => {
+  it("draws exactly one QR, the dynamic one, with its valid-until date", async () => {
+    const { text } = await renderFixture("razorpayQr", "DESIGN_8");
+    expect((text.match(/Scan to pay/g) ?? []).length).toBe(1);
+    expect(text).toContain("Valid until 31 Jan 2099");
+    expect(text).not.toContain("https://rzp.io/i/rq1");
+  });
+});

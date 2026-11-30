@@ -7,7 +7,7 @@ tags: ["UPI QR", "scan to pay", "Paytm", "Google Pay", "invoice QR code"]
 estimatedMinutes: 4
 icon: "QrCode"
 datePublished: "2026-11-21"
-dateModified: "2026-11-21"
+dateModified: "2026-11-29"
 ---
 
 # How to Add a UPI QR Code to Your Invoices
@@ -31,7 +31,7 @@ Upload up to three QR images from Paytm, Google Pay, PhonePe or your bank. Give 
 
 ## Which QR is shown
 
-A payment-link QR comes first, then your UPI QR, then your uploaded images. See the diagram in [Invoice Designs](/help/invoice-designs).
+If you have turned on the Razorpay dynamic QR it comes first, then a payment-link QR, then your UPI QR, then your uploaded images. See the diagram in [Invoice Designs](/help/invoice-designs).
 
 ## Where it appears
 

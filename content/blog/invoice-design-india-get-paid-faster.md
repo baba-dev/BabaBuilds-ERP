@@ -2,7 +2,7 @@
 title: "Invoice Design for Indian Businesses: Eight Layouts That Help You Get Paid Faster"
 description: "A good invoice answers your client's questions before they ask. See eight invoice designs for India, with GST, TDS and net payable, a scan-to-pay UPI QR, PAID stamps and your own brand colour."
 datePublished: "2026-11-21"
-dateModified: "2026-11-21"
+dateModified: "2026-11-29"
 author: "BabaBuilds Team"
 tags: ["invoice design", "GST invoice format", "TDS on invoice", "UPI QR code invoice", "invoice template India", "get paid faster"]
 image:
@@ -34,9 +34,9 @@ The **Pay-Fast** design puts the amount due in a large block and a scan-to-pay Q
 
 <Figure src="/help/invoice-designs/pay-fast-qr.webp" alt="Pay-Fast invoice with a large amount due and a UPI scan to pay QR" caption="Pay-Fast: the amount due and the QR are the first things a client sees." width={900} height={1273} />
 
-The QR that appears follows a simple order, so you never have to think about it:
+If you use Razorpay you can also switch on a **dynamic QR**: a single-use QR for the exact amount due, printed with a "valid until" date and recorded on the invoice automatically. The QR that appears follows a simple order, so you never have to think about it:
 
-<Figure src="/help/diagrams/invoice_qr_priority.svg" alt="QR priority: payment link, then UPI QR from your UPI ID, then uploaded QR images" caption="A payment link QR comes first, then your UPI QR, then your uploaded images." width={960} height={330} />
+<Figure src="/help/diagrams/invoice_qr_priority.svg" alt="QR priority: optional Razorpay QR, then payment link, then UPI QR from your UPI ID, then uploaded QR images" caption="The optional Razorpay QR comes first, then the payment link QR, your UPI QR and your uploaded images." width={960} height={360} />
 
 ## Problem 3: The client deducts TDS and pays the wrong amount
 

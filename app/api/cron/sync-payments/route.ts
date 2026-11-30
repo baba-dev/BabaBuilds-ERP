@@ -4,6 +4,7 @@ import Stripe from "stripe";
 import Razorpay from "razorpay";
 import { isCronAuthorized, unauthorizedCronResponse } from '@/lib/security/cron-auth';
 import { getErrorMessage } from "@/lib/error-utils";
+import { reconcileAllActiveQrs } from "@/lib/razorpay-qr/reconcile";
 
 // Force node runtime for cron if needed, though standard Edge might be fine
 export const runtime = 'nodejs';
@@ -97,7 +98,16 @@ export async function GET(req: Request) {
       }
     }
 
-    return NextResponse.json({ success: true, ...results });
+    // 2. Razorpay dynamic QR codes (tenant keys, polled like payment links). Its failure never affects the link sync above.
+    let qr: Awaited<ReturnType<typeof reconcileAllActiveQrs>> | { error: true };
+    try {
+      qr = await reconcileAllActiveQrs();
+    } catch (err: unknown) {
+      console.error("[sync-payments] Razorpay QR reconcile failed:", getErrorMessage(err));
+      qr = { error: true };
+    }
+
+    return NextResponse.json({ success: true, ...results, qr });
   } catch (err: unknown) {
     return NextResponse.json({ error: getErrorMessage(err), ...results }, { status: 500 });
   }

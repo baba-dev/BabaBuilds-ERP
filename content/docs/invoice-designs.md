@@ -8,7 +8,7 @@ estimatedMinutes: 9
 isFeatured: true
 icon: "Palette"
 datePublished: "2026-11-21"
-dateModified: "2026-11-21"
+dateModified: "2026-11-29"
 ---
 
 # Invoice Designs: Eight Layouts, Brand Colour, TDS and UPI QR
@@ -95,7 +95,9 @@ Add your payment details once and your invoices can carry a QR code that clients
 - **Uploaded QR images:** add up to three static QRs from Paytm, Google Pay, PhonePe or your bank. They do not include the amount, so the client types it. Each image must be under 1 MB.
 - Both are optional, and you can also add a UPI ID during onboarding.
 
-<HelpImage src="/help/diagrams/invoice_qr_priority.svg" alt="QR priority: payment link QR first, then a UPI QR from your UPI ID, then your uploaded QR images" caption="The invoice shows the best option it has." width={960} height={330} />
+<HelpImage src="/help/diagrams/invoice_qr_priority.svg" alt="QR priority: the optional Razorpay QR first, then the payment link QR, a UPI QR from your UPI ID, and your uploaded QR images" caption="The invoice shows the best option it has." width={960} height={360} />
+
+If you use Razorpay, you can also turn on the **Razorpay dynamic QR** in Settings → Payment gateways. It is a single-use QR for the exact amount due (net of TDS), printed with a "valid until" date, and the payment is recorded on the invoice automatically within about 15 minutes. It needs QR Codes enabled on your Razorpay account; if they are not, nothing changes and your invoices keep using the payment link and UPI QRs.
 
 QR codes appear on **Pay-Fast** and on the **Receipt**. They are shown only for INR invoices with something left to collect. The receipt keeps a single small QR at the end.
 

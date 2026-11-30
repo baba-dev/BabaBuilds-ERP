@@ -27,6 +27,14 @@ export const prepareQr = async (pdfDoc: PDFDocument, source: InvoiceQrSource): P
     const image = await loadPrivateImage(pdfDoc, source.imagePath);
     return image ? { source, matrix: [], image } : null;
   }
+  if (source.kind === "RAZORPAY_QR") {
+    if (source.imagePath && !source.uri) {
+      const image = await loadPrivateImage(pdfDoc, source.imagePath);
+      return image ? { source, matrix: [], image } : null;
+    }
+    const razorpayMatrix = source.uri ? qrMatrix(source.uri) : [];
+    return razorpayMatrix.length > 0 ? { source, matrix: razorpayMatrix, image: null } : null;
+  }
   const matrix = qrMatrix(source.kind === "UPI" ? source.uri : source.url);
   return matrix.length > 0 ? { source, matrix, image: null } : null;
 };
@@ -52,8 +60,12 @@ export const scanPanelMode = (vm: InvoiceViewModel): ScanPanelMode => {
   const source = vm.paymentQrs[0];
   if (!source) return "BANK";
   if (source.kind === "STATIC_IMAGE") return "QR";
+  if (source.kind === "RAZORPAY_QR") return source.imagePath && !source.uri ? "QR" : source.uri && qrMatrix(source.uri).length > 0 ? "QR" : "BANK";
   return qrMatrix(source.kind === "UPI" ? source.uri : source.url).length > 0 ? "QR" : "BANK";
 };
+
+/** "31 Jan 2099", the same day format the rest of the invoice uses. */
+export const formatValidUntil = (date: Date, locale: string): string => date.toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" });
 
 const dueOf = (vm: InvoiceViewModel) => (vm.payment.kind === "PARTIAL" ? vm.payment.balanceDue : vm.netPayable);
 
@@ -106,13 +118,16 @@ export const drawScanToPay = async (args: {
     const textWidth = x + width - PAD - textX;
     drawText(page, pageHeight, fonts, "AMOUNT DUE", textX, qrTop + 12, 7, { isBold: true, color: MUTED });
     drawText(page, pageHeight, fonts, safeText(fonts.bold, money(due)), textX, qrTop + 30, 13, { isBold: true, color: INK });
-    const hint = source.kind === "PAYMENT_LINK" ? "UPI, cards or netbanking" : source.kind === "UPI" ? "Any UPI app" : "Scan, then type the amount";
+    const hint = source.kind === "PAYMENT_LINK" ? "UPI, cards or netbanking" : source.kind === "UPI" || source.kind === "RAZORPAY_QR" ? "Any UPI app" : "Scan, then type the amount";
     wrapTextByWidth(fonts.regular, hint, textWidth, 7.5).forEach((line, i) => drawText(page, pageHeight, fonts, line, textX, qrTop + 48 + i * 9.5, 7.5, { color: MUTED }));
     const belowTop = qrTop + QR_SIZE + 10;
     if (source.kind === "PAYMENT_LINK") {
       const linkLines = wrapTextByWidth(fonts.regular, source.url, width - PAD * 2, 6.5).slice(0, 3);
       linkLines.forEach((line, i) => drawText(page, pageHeight, fonts, line, x + PAD, belowTop + 6 + i * 8, 6.5, { color: tokens.accent }));
       addLinkAnnotation(pdfDoc, page, x + PAD, pageHeight - (belowTop + linkLines.length * 8 + 2), width - PAD * 2, linkLines.length * 8 + 2, source.url);
+    } else if (source.kind === "RAZORPAY_QR") {
+      drawText(page, pageHeight, fonts, safeText(fonts.regular, `Valid until ${formatValidUntil(source.validUntil, vm.userLocale)}`), x + PAD, belowTop + 8, 8, { isBold: true, color: INK });
+      drawText(page, pageHeight, fonts, "Exact amount, reconciled automatically", x + PAD, belowTop + 18, 7, { color: MUTED });
     } else if (source.kind === "UPI") {
       drawText(page, pageHeight, fonts, safeText(fonts.regular, `UPI · ${source.vpa}`), x + PAD, belowTop + 8, 8, { color: INK });
     } else {
@@ -170,9 +185,10 @@ export const drawMoreWaysToPay = async (args: {
     const tx = x + i * TILE_WIDTH;
     page.drawRectangle({ x: tx - 3, y: pageHeight - top - TILE_QR - 3, width: TILE_QR + 6, height: TILE_QR + 6, borderColor: rgb(0.86, 0.87, 0.89), borderWidth: 0.6, color: WHITE });
     drawPreparedQr(page, p, tx, top, TILE_QR);
+    if (p.source.kind === "PAYMENT_LINK") addLinkAnnotation(pdfDoc, page, tx - 3, pageHeight - top - TILE_QR - 3, TILE_WIDTH - 6, TILE_QR + 6, p.source.url);
     const textX = tx + TILE_QR + 12;
     drawText(page, pageHeight, fonts, safeText(fonts.bold, p.source.label), textX, top + 10, 9, { isBold: true, color: INK });
-    const caption = p.source.kind === "UPI" ? `Exact amount ${money(dueOf(vm))}` : `Enter amount ${money(dueOf(vm))}, ref ${vm.invoiceNumber}`;
+    const caption = p.source.kind === "UPI" ? `Exact amount ${money(dueOf(vm))}` : p.source.kind === "PAYMENT_LINK" ? "UPI, cards or netbanking" : p.source.kind === "RAZORPAY_QR" ? `Exact amount ${money(dueOf(vm))}` : `Enter amount ${money(dueOf(vm))}, ref ${vm.invoiceNumber}`;
     wrapTextByWidth(fonts.regular, safeText(fonts.regular, caption), TILE_WIDTH - TILE_QR - 18, 7).slice(0, 4).forEach((line, k) => drawText(page, pageHeight, fonts, line, textX, top + 22 + k * 9, 7, { color: MUTED }));
   });
   return top + TILE_QR + 14;

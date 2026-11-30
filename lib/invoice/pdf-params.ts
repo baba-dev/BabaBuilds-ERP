@@ -1,6 +1,6 @@
 import { isStateCode } from "@/lib/gst/states";
 import { resolveTreatment, type ClientGstDefaults, type InvoiceGstOverrides } from "@/lib/gst/source";
-import type { PDFLine } from "@/lib/invoice/build-invoice-view-model";
+import type { PDFLine, PDFParams } from "@/lib/invoice/build-invoice-view-model";
 import type { GstInput } from "@/lib/invoice/gst-breakdown";
 import { normalizePayeeName, normalizeUpiVpa } from "@/lib/invoice/upi";
 
@@ -52,10 +52,18 @@ export const designUsesPaymentQrs = (theme: string | null | undefined): boolean 
 export const toPdfPaymentQrs = (
   profile: { upiVpa?: string | null; upiPayeeName?: string | null },
   images: Array<{ label: string; imagePath: string; sortOrder: number }>,
-): { upi: { vpa: string; payeeName: string | null } | undefined; staticQrs: Array<{ label: string; imagePath: string }> } => {
+  razorpayQr?: PDFParams["razorpayQr"],
+): { upi: { vpa: string; payeeName: string | null } | undefined; staticQrs: Array<{ label: string; imagePath: string }>; razorpayQr?: PDFParams["razorpayQr"] } => {
   const vpa = normalizeUpiVpa(profile.upiVpa);
   return {
+    ...(razorpayQr ? { razorpayQr } : {}),
     upi: vpa ? { vpa, payeeName: normalizePayeeName(profile.upiPayeeName) } : undefined,
     staticQrs: [...images].sort((a, b) => a.sortOrder - b.sortOrder).slice(0, 3).map((q) => ({ label: q.label, imagePath: q.imagePath })),
   };
 };
+
+/** A Razorpay QR created at generation time, reduced to what the renderer needs (no keys, no ids). */
+export const toRazorpayQrParams = (
+  pending: { upiUri: string | null; imagePath: string | null; amountPaise: number; closeBy: Date } | null | undefined,
+): PDFParams["razorpayQr"] | undefined =>
+  pending ? { uri: pending.upiUri, imagePath: pending.imagePath, amountRupees: pending.amountPaise / 100, validUntil: pending.closeBy } : undefined;

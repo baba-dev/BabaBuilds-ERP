@@ -7,6 +7,7 @@ import { addInvoiceEvent } from "@/lib/invoices/events";
 import { effectiveTotal } from "@/lib/invoices/serialize";
 import { restoreInvoiceStock } from "@/lib/invoices/stock";
 import { invalidateInvoiceCaches, type PaymentFailure } from "@/lib/invoices/payments";
+import { closeActiveQrs } from "@/lib/razorpay-qr/service";
 import { fyLabelFor } from "@/lib/invoices/period";
 
 const SEQUENCE_WIDTH = 3;
@@ -98,7 +99,10 @@ export async function voidInvoice(input: {
         });
         return { ok: true, creditNoteNumber } as const;
       });
-      if (outcome.ok) await invalidateInvoiceCaches(input.workspaceId, "void");
+      if (outcome.ok) {
+        await invalidateInvoiceCaches(input.workspaceId, "void");
+        try { await closeActiveQrs(input.invoiceId, "invoice void"); } catch (error) { console.error("[invoice-void] closing the Razorpay QR failed", error); }
+      }
       return outcome;
     } catch (error) {
       // Credit-note number collision with a concurrent void: retry with a fresh number.

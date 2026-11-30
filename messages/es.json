@@ -6774,7 +6774,9 @@
       "stripeHint": "Empieza por pk_live_.",
       "stripeSecret": "Clave secreta de Stripe",
       "default": "Pasarela por defecto",
-      "defaultHint": "Se usa en los nuevos enlaces de pago."
+      "defaultHint": "Se usa en los nuevos enlaces de pago.",
+      "dynamicQr": "QR dinámico de Razorpay",
+      "dynamicQrHint": "Añade un QR UPI de importe fijo a cada factura Pay-Fast y registra el pago automáticamente. Debes tener QR Codes activado en tu cuenta de Razorpay; si no, las facturas usan el enlace de pago."
     },
     "shop": {
       "enable": "Tienda pública en línea",
