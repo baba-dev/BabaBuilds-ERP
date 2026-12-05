@@ -54,7 +54,8 @@ type SetupPayload = {
 };
 
 function isValidEmail(email: string) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  // Bound the input first so the pattern below cannot backtrack on very long strings (ReDoS).
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 function maybeEncryptedSecret(raw?: string | null): string | null | undefined {

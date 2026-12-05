@@ -54,28 +54,30 @@ export function buildPreview(args: {
   let skipped = 0;
 
   const validatedRows: ValidatedRow[] = args.rows.map((row, idx) => {
-    const original: Record<string, string> = {};
-    args.headers.forEach((h, i) => {
-      original[h] = String(row[i] ?? '').trim();
-    });
+    // Own data properties only: header names come from an uploaded file and must never reach `__proto__`.
+    const original: Record<string, string> = Object.fromEntries(
+      args.headers.map((h, i) => [h, String(row[i] ?? '').trim()] as const),
+    );
 
     const normalized: Record<string, unknown> = {};
+    const put = (key: string, value: unknown) =>
+      Object.defineProperty(normalized, key, { value, enumerable: true, writable: true, configurable: true });
     const issues: RowIssue[] = [];
 
     for (const [header, field] of headerToField.entries()) {
       const raw = original[header] ?? '';
       if (['amount', 'defaultPrice', 'price', 'taxRate', 'taxAmount', 'unitCost', 'sellingPrice', 'totalAmount', 'currentStock', 'reorderLevel'].includes(field)) {
         const num = toNum(raw);
-        normalized[field] = num;
+        put(field, num);
         if (raw && num === null) issues.push({ field, severity: 'error', code: 'INVALID_NUMBER', message: `${field} must be numeric.` });
       } else if (['active'].includes(field)) {
-        normalized[field] = toBool(raw);
+        put(field, toBool(raw));
       } else if (['date', 'dateCreated', 'validUntil'].includes(field)) {
         const d = toDate(raw);
-        normalized[field] = d?.toISOString() ?? null;
+        put(field, d?.toISOString() ?? null);
         if (raw && !d) issues.push({ field, severity: 'error', code: 'INVALID_DATE', message: `${field} is not a valid date.` });
       } else {
-        normalized[field] = raw;
+        put(field, raw);
       }
     }
 

@@ -44,11 +44,13 @@ export const invoiceListQuerySchema = z.object({
 export type InvoiceListQuery = z.infer<typeof invoiceListQuerySchema>;
 
 export function parseInvoiceListQuery(searchParams: URLSearchParams) {
-  const raw: Record<string, unknown> = {};
-  for (const key of new Set(searchParams.keys())) {
-    const all = searchParams.getAll(key);
-    raw[key] = all.length > 1 ? all : all[0];
-  }
+  // Own data properties only: Object.fromEntries cannot be steered into `__proto__` writes.
+  const raw: Record<string, unknown> = Object.fromEntries(
+    [...new Set(searchParams.keys())].map((key) => {
+      const all = searchParams.getAll(key);
+      return [key, all.length > 1 ? all : all[0]] as const;
+    }),
+  );
   return invoiceListQuerySchema.safeParse(raw);
 }
 

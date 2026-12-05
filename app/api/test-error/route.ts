@@ -3,7 +3,7 @@ import { getErrorMessage } from "@/lib/error-utils";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
+export async function GET() {
   // We trigger an intentional backend error to test the global error boundary and AI Logger
   try {
     // Simulating a deep backend failure (e.g. Prisma Error or undefined variable)
@@ -18,7 +18,8 @@ export async function GET(req: Request) {
     // Since API routes don't always hit global-error.tsx (which is for the app router UI),
     // we manually log it here as if a middleware or wrapper caught it.
     
-    const baseUrl = req.url ? new URL(req.url).origin : "http://localhost:3000";
+    // Fixed, server-configured origin: never derive the request target from the incoming URL (SSRF).
+    const baseUrl = (process.env.NEXTAUTH_URL ?? "http://localhost:3000").replace(/\/$/, "");
     
     // Fire to our internal logger
     fetch(`${baseUrl}/api/diagnostics/log`, {

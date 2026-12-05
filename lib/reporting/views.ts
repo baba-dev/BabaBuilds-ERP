@@ -91,23 +91,24 @@ export async function sendViewEmail(v: ViewRowDb, now: Date, overrideTo?: string
   if (!result) throw new Error('REPORT_GONE');
   const labels = Object.fromEntries([...result.columns.map((c) => [c.key, pretty(c.key)]), ...result.kpis.map((k) => [k.key, pretty(k.key)]), ['total', 'Total']]);
   const stamp = now.toISOString().slice(0, 10);
-  const files: string[] = [];
+  // Private (0700) directory instead of predictable names in the shared temp dir.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'report-'));
   const attachments: Array<{ filename: string; path: string; contentType: string }> = [];
   try {
     if (v.scheduleFormat !== 'PDF') {
-      const f = path.join(os.tmpdir(), `report-${v.id}-${now.getTime()}.csv`);
-      await fs.writeFile(f, await reportToCsv(def, result, labels), 'utf8'); files.push(f);
+      const f = path.join(tmpDir, `report-${v.id}.csv`);
+      await fs.writeFile(f, await reportToCsv(def, result, labels), 'utf8');
       attachments.push({ filename: `${def.id}-${stamp}.csv`, path: f, contentType: 'text/csv' });
     }
     if (v.scheduleFormat !== 'CSV') {
-      const f = path.join(os.tmpdir(), `report-${v.id}-${now.getTime()}.pdf`);
-      await fs.writeFile(f, await buildReportPdf({ title: v.name, company: { name: profile.companyName, address: profile.address, taxId: profile.gstin, taxIdLabel: profile.taxIdLabel }, periodLabel: result.range ? `${result.range.key.replace(/_/g, ' ')}` : stamp, result, labels })); files.push(f);
+      const f = path.join(tmpDir, `report-${v.id}.pdf`);
+      await fs.writeFile(f, await buildReportPdf({ title: v.name, company: { name: profile.companyName, address: profile.address, taxId: profile.gstin, taxIdLabel: profile.taxIdLabel }, periodLabel: result.range ? `${result.range.key.replace(/_/g, ' ')}` : stamp, result, labels }));
       attachments.push({ filename: `${def.id}-${stamp}.pdf`, path: f, contentType: 'application/pdf' });
     }
     const base = process.env.NEXTAUTH_URL?.replace(/\/$/, '') ?? '';
     await sendEmail({ route: 'user', profile, to: recipients.join(', '), subject: `${v.name} · ${stamp}`, html: reportEmailHtml(v.name, result, `${base}/reporting/${v.reportId}`), text: `${v.name}\n${base}/reporting/${v.reportId}`, attachments });
   } finally {
-    await Promise.all(files.map((f) => fs.rm(f, { force: true }).catch(() => null)));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => null);
   }
 }
 

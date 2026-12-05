@@ -541,7 +541,7 @@ export async function POST(request: Request) {
             }
           } else if (defaultGateway === 'RAZORPAY') {
             if (baseCurrency !== 'INR') {
-              console.info(`[generate] Razorpay link skipped: unsupported currency "${baseCurrency}" (requires INR).`);
+              console.info(`[generate] Razorpay link skipped: unsupported currency "${JSON.stringify(String(baseCurrency)).slice(1, -1)}" (requires INR).`);
               paymentLinkSkipReason = "UNSUPPORTED_CURRENCY";
             } else if (!profileSettings.razorpayKeyId || !profileSettings.razorpayKeySecret) {
               console.info('[generate] Razorpay link skipped: missing Razorpay credentials in workspace settings.');
