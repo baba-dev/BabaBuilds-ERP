@@ -59,9 +59,8 @@ export function buildPreview(args: {
       args.headers.map((h, i) => [h, String(row[i] ?? '').trim()] as const),
     );
 
-    const normalized: Record<string, unknown> = {};
-    const put = (key: string, value: unknown) =>
-      Object.defineProperty(normalized, key, { value, enumerable: true, writable: true, configurable: true });
+    const normalizedFields = new Map<string, unknown>();
+    const put = (key: string, value: unknown) => normalizedFields.set(key, value);
     const issues: RowIssue[] = [];
 
     for (const [header, field] of headerToField.entries()) {
@@ -80,6 +79,8 @@ export function buildPreview(args: {
         put(field, raw);
       }
     }
+
+    const normalized: Record<string, unknown> = Object.fromEntries(normalizedFields);
 
     adapter.fields.filter((f) => f.required).forEach((f) => {
       if (!normalized[f.key]) {
