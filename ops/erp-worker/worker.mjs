@@ -266,6 +266,40 @@ worker.on('failed', (job) => {
 let publishing = false;
 let stopping = false;
 
+// Recurring expenses and the "bills to pay" digest. The logic lives in the web app
+// (runDueRecurring is idempotent: a date already posted is skipped, and the digest
+// skips a workspace that got one in the last 20h), so the worker only calls the
+// protected cron route on loopback. No payload, secret or response body is logged.
+// On by default when CRON_SECRET is set; ERP_EXPENSE_CRON_ENABLED=false opts out.
+const EXPENSE_CRON_EVERY_MS = 6 * 3_600_000;
+const EXPENSE_CRON_RETRY_MS = 15 * 60_000;
+const EXPENSE_CRON_FIRST_MS = 2 * 60_000;
+const expenseCronSecret = process.env.CRON_SECRET || '';
+const expenseCronActive = process.env.ERP_EXPENSE_CRON_ENABLED?.trim().toLowerCase() !== 'false' &&
+  expenseCronSecret.length > 0;
+const expenseCronPort = /^[0-9]{2,5}$/.test(process.env.PORT || '') ? process.env.PORT : '3000';
+let expenseCronNextAt = Date.now() + EXPENSE_CRON_FIRST_MS;
+let expenseCronRunning = false;
+async function runExpenseCron() {
+  if (!expenseCronActive || expenseCronRunning || stopping || Date.now() < expenseCronNextAt) return;
+  expenseCronRunning = true;
+  try {
+    const response = await fetch('http://127.0.0.1:' + expenseCronPort + '/api/cron/expense-automation', {
+      headers: { authorization: 'Bearer ' + expenseCronSecret },
+      signal: AbortSignal.timeout(120_000),
+    });
+    await response.arrayBuffer().catch(() => undefined);
+    if (!response.ok) throw new Error('HTTP_' + response.status);
+    expenseCronNextAt = Date.now() + EXPENSE_CRON_EVERY_MS;
+    console.log('[erp-worker] EXPENSE_CRON_OK');
+  } catch {
+    expenseCronNextAt = Date.now() + EXPENSE_CRON_RETRY_MS;
+    console.error('[erp-worker] EXPENSE_CRON_FAILED');
+  } finally {
+    expenseCronRunning = false;
+  }
+}
+
 // Publish one short-lived operational marker only after a reconciler pass.
 // 'degraded' means the worker process is alive but reconciliation failed;
 // missing/expired means no recent successful heartbeat. Contains no PII.
@@ -326,7 +360,7 @@ async function start() {
   console.log('[erp-worker] READY');
   void publishPending();
 }
-const tick = setInterval(() => void publishPending(), POLL_MS);
+const tick = setInterval(() => { void publishPending(); void runExpenseCron(); }, POLL_MS);
 tick.unref();
 
 async function shutdown() {

@@ -20,3 +20,19 @@ describe('Phase 4 standalone worker guardrails', () => {
     expect(source).not.toContain('{ task:');
   });
 });
+
+describe('worker recurring-expense scheduler', () => {
+  const source = fs.readFileSync('ops/erp-worker/worker.mjs', 'utf8');
+  it('calls the protected cron route on loopback with the cron secret and logs no payload', () => {
+    expect(source).toContain("'http://127.0.0.1:' + expenseCronPort + '/api/cron/expense-automation'");
+    expect(source).toContain("authorization: 'Bearer ' + expenseCronSecret");
+    expect(source).toContain("ERP_EXPENSE_CRON_ENABLED?.trim().toLowerCase() !== 'false'");
+    expect(source).toContain('void runExpenseCron()');
+    expect(source).not.toMatch(/console\.\w+\([^)]*expenseCronSecret/);
+  });
+  it('retries a failure sooner than a success and cannot overlap runs', () => {
+    expect(source).toContain('EXPENSE_CRON_RETRY_MS = 15 * 60_000');
+    expect(source).toContain('EXPENSE_CRON_EVERY_MS = 6 * 3_600_000');
+    expect(source).toContain('expenseCronRunning');
+  });
+});

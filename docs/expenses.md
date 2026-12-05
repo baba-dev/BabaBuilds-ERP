@@ -5,6 +5,8 @@ Beyond the ledger, the Expenses module has vendors, approvals, recurring schedul
 ## Daily job (needs scheduling on the server)
 `GET /api/cron/expense-automation` with `Authorization: Bearer $CRON_SECRET`, like the other cron routes. It posts recurring expenses that have come due and sends each workspace one "bills to pay" digest. Without it, people can still press **Post due now** on the Recurring tab.
 
+The ERP background worker (`ops/erp-worker/worker.mjs`) calls this route itself: 2 minutes after it starts, then every 6 hours (retrying after 15 minutes on failure). It needs `CRON_SECRET` in the worker's environment and the web app on `127.0.0.1:$PORT` (default 3000); set `ERP_EXPENSE_CRON_ENABLED=false` to turn it off. The route is idempotent, so a crontab entry alongside it is harmless. The worker only runs where the Redis job flags are enabled; otherwise keep using the crontab entry in `docs/cron.md`.
+
 ## Bill inbox
 Rules > Bill inbox gives a secret webhook address. Point the inbound-mail webhook of your provider (Postmark, Mailgun, SendGrid or any forwarder that can POST JSON or a form) at it. Each good attachment (image or PDF) becomes a **draft** under Review; drafts never count until approved. The token in the URL is the only credential: rotate it from Rules if it leaks. Reading bills uses the workspace's Groq key (Business Settings); without a key the draft is created with no amount to fill in. Set `GROQ_VISION_MODEL` / `GROQ_TEXT_MODEL` to change the models.
 
