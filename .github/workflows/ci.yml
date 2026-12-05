@@ -297,13 +297,23 @@ jobs:
 
       # Exercise production artifact transport without VPS credentials.
       - name: Upload immutable ARM64 candidate
-        uses: actions/upload-artifact@v4
+        id: immutable-upload
+        uses: actions/upload-artifact@v7
         with:
           name: erp-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/erp-release/
+          archive: true
           if-no-files-found: error
           retention-days: 1
           overwrite: true
+      - name: Verify artifact upload receipt
+        env:
+          ARTIFACT_ID: ${{ steps.immutable-upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.immutable-upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[a-fA-F0-9]{64}$ ]]
 
   artifact-transfer:
     name: Immutable ARM64 artifact transfer
