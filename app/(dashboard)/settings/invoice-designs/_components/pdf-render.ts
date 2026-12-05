@@ -37,7 +37,8 @@ export async function renderPreview(url: string, canvas: HTMLCanvasElement, cssW
     const sample = res.headers.get("X-Preview-Sample") === "1";
     const data = new Uint8Array(await res.arrayBuffer());
     const lib = await loadPdfJs();
-    const doc = await lib.getDocument({ data }).promise;
+    const loadingTask = lib.getDocument({ data });
+    const doc = await loadingTask.promise;
     try {
       const page = await doc.getPage(1);
       const base = page.getViewport({ scale: 1 });
@@ -53,7 +54,8 @@ export async function renderPreview(url: string, canvas: HTMLCanvasElement, cssW
       await task.promise;
       return { aspect: base.width / base.height, sample };
     } finally {
-      void doc.destroy();
+      // pdf.js 6 releases the document through its loading task (PDFDocumentProxy no longer has destroy()).
+      void loadingTask.destroy();
     }
   } finally {
     if (!urgent) release();

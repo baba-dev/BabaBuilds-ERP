@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import yaml from "js-yaml";
+import { load as loadYaml } from "js-yaml";
 
 const docsDir = path.join(process.cwd(), "content", "docs");
 
@@ -50,7 +50,7 @@ function parseFrontmatter(raw: string): { data: Record<string, unknown>; content
     return { data: {}, content: raw };
   }
 
-  const parsed = yaml.load(match[1]);
+  const parsed = loadYaml(match[1]);
   const data =
     parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
