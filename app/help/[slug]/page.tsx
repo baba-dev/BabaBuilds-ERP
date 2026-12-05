@@ -443,7 +443,7 @@ export default async function DocPage({ params }: Props) {
       <div className="flex flex-col sm:flex-row gap-3 pt-12 border-t border-zinc-100 dark:border-zinc-800">
         {prevDoc ? (
           <Link
-            href={`/help/${prevDoc.slug}`}
+            href={`/help/${encodeURIComponent(prevDoc.slug)}`}
             className="flex-1 flex items-center gap-4 p-5 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-indigo-300 dark:hover:border-indigo-700/50 hover:shadow-lg hover:-translate-y-0.5 transition-all group"
           >
             <div className="w-10 h-10 rounded-full bg-zinc-50 dark:bg-zinc-800 flex items-center justify-center group-hover:bg-indigo-50 dark:group-hover:bg-indigo-950/30 transition-colors">
@@ -460,7 +460,7 @@ export default async function DocPage({ params }: Props) {
 
         {nextDoc && (
           <Link
-            href={`/help/${nextDoc.slug}`}
+            href={`/help/${encodeURIComponent(nextDoc.slug)}`}
             className="flex-1 flex items-center justify-end gap-4 p-5 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-indigo-300 dark:hover:border-indigo-700/50 hover:shadow-lg hover:-translate-y-0.5 transition-all text-right group"
           >
             <div>

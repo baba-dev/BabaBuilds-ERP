@@ -156,7 +156,7 @@ export function OverviewTab({ data, canFile, canManage, issueCount, onOpen, onFi
                         <motion.div initial={{ height: 0 }} animate={{ height: `${(p.outputTax / max) * 100}%` }} transition={{ duration: 0.6, delay: i * 0.03 }} className="w-1/2 min-w-1 rounded-t bg-gradient-to-t from-indigo-500 to-violet-400" />
                         <motion.div initial={{ height: 0 }} animate={{ height: `${(p.itc / max) * 100}%` }} transition={{ duration: 0.6, delay: i * 0.03 + 0.05 }} className="w-1/2 min-w-1 rounded-t bg-gradient-to-t from-emerald-500 to-teal-300" />
                       </div>
-                      <span className="text-[11px] text-muted-foreground">{p.key.slice(-2).replace("Q", "Q")}</span>
+                      <span className="text-[11px] text-muted-foreground">{p.key.slice(-2)}</span>
                     </div>
                   ))}
                 </div>

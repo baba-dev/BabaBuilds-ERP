@@ -26,11 +26,13 @@ export const retainerListQuerySchema = z.object({
 export type RetainerListQuery = z.infer<typeof retainerListQuerySchema>;
 
 export function parseRetainerListQuery(sp: URLSearchParams) {
-  const raw: Record<string, unknown> = {};
-  for (const key of new Set(sp.keys())) {
-    const all = sp.getAll(key);
-    raw[key] = all.length > 1 ? all : all[0];
-  }
+  // Own data properties only: Object.fromEntries cannot be steered into `__proto__` writes.
+  const raw: Record<string, unknown> = Object.fromEntries(
+    [...new Set(sp.keys())].map((key) => {
+      const all = sp.getAll(key);
+      return [key, all.length > 1 ? all : all[0]] as const;
+    }),
+  );
   return retainerListQuerySchema.safeParse(raw);
 }
 

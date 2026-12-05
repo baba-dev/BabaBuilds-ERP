@@ -4,9 +4,9 @@ const BASE_URL = process.env.BASE_URL || "http://127.0.0.1:3000";
 const BASE_HOSTNAME = new URL(BASE_URL).hostname;
 
 const NOISE_HOST_PATTERNS = [
-  /fundingchoicesmessages\.google\.com/i,
-  /googlesyndication\.com/i,
-  /gstatic\.com/i,
+  /^https?:\/\/([^/]+\.)?fundingchoicesmessages\.google\.com(\/|$)/i,
+  /^https?:\/\/([^/]+\.)?googlesyndication\.com(\/|$)/i,
+  /^https?:\/\/([^/]+\.)?gstatic\.com(\/|$)/i,
 ];
 
 function isKnownThirdPartyNoise(url: string): boolean {

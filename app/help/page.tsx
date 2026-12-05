@@ -106,7 +106,7 @@ export default function HelpPage() {
           {featured.map((doc) => (
             <Link
               key={doc.slug}
-              href={`/help/${doc.slug}`}
+              href={`/help/${encodeURIComponent(doc.slug)}`}
               className="group flex flex-col justify-between p-6 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-indigo-300 dark:hover:border-indigo-700/50 hover:shadow-md transition-all duration-200"
             >
               <div>

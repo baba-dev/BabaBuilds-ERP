@@ -48,7 +48,9 @@ export async function sendPayslips(args: { workspaceId: string; runId: string; u
   for (const l of lines) {
     if (!l.employee.email) { result.skipped.push({ name: l.employee.name, reason: 'NO_EMAIL' }); continue; }
     if (l.payslipSentAt && !args.resend) { result.skipped.push({ name: l.employee.name, reason: 'ALREADY_SENT' }); continue; }
-    const file = path.join(os.tmpdir(), `payslip-${l.id}-${Date.now()}.pdf`);
+    // Private (0700) directory: a predictable name in the shared temp dir can be pre-created or symlinked by another local user.
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'payslip-'));
+    const file = path.join(dir, `payslip-${l.id}.pdf`);
     try {
       const { pdf, filename } = await renderPayslip(workspaceId, detail, l);
       await fs.writeFile(file, pdf);
@@ -64,7 +66,7 @@ export async function sendPayslips(args: { workspaceId: string; runId: string; u
       console.error('[payroll/payslip-email]', err);
       result.failed.push({ name: l.employee.name });
     } finally {
-      await fs.rm(file, { force: true }).catch(() => null);
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => null);
     }
   }
   return result;
