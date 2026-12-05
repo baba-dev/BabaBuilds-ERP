@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import yaml from "js-yaml";
+import { load as loadYaml } from "js-yaml";
 
 const blogDir = path.join(process.cwd(), "content", "blog");
 
@@ -25,7 +25,7 @@ const dateStr = (v: unknown) => (v instanceof Date ? v.toISOString().slice(0, 10
 function parse(slug: string, raw: string): BlogPost | null {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (!match) return null;
-  const data = (yaml.load(match[1]) ?? {}) as Record<string, unknown>;
+  const data = (loadYaml(match[1]) ?? {}) as Record<string, unknown>;
   const title = str(data.title);
   const description = str(data.description);
   const datePublished = dateStr(data.datePublished);

@@ -3,9 +3,9 @@ import {readFileSync} from 'node:fs';
 const manifest=JSON.parse(readFileSync('package.json','utf8'));
 const lock=JSON.parse(readFileSync('package-lock.json','utf8'));
 const core={
- 'next':'16.4.5','react':'19.3.1','react-dom':'19.3.1',
+ 'next':'16.4.6','react':'19.3.1','react-dom':'19.3.1',
  '@prisma/client':'7.10.1','prisma':'7.10.1','@prisma/adapter-pg':'7.10.1',
- '@serwist/next':'9.5.13','serwist':'9.5.13','eslint-config-next':'16.4.5'
+ '@serwist/next':'9.6.0','serwist':'9.6.0','eslint-config-next':'16.4.6'
 };
 const version=(name)=>lock.packages['node_modules/'+name]?.version;
 for(const [name,expected] of Object.entries(core))
@@ -16,7 +16,7 @@ function min(actual,expected){
  return a[0]===b[0]&&(a[1]>b[1]||(a[1]===b[1]&&a[2]>=b[2]));
 }
 for(const [name,minimum] of Object.entries({
- axios:'1.21.1','follow-redirects':'1.16.3','js-yaml':'4.3.2',
+ axios:'1.21.1','follow-redirects':'1.16.3','js-yaml':'5.5.0',
  '@humanfs/node':'0.16.8',postcss:'8.5.33',nanoid:'3.3.20','source-map-js':'1.2.2'
 })) assert.ok(min(version(name),minimum),name+' unsafe: '+version(name));
 for(const [path,minimum] of Object.entries({
