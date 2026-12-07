@@ -75,7 +75,7 @@
     "@types/jszip": "^3.4.1",
     "@types/web-push": "^3.6.4",
     "bcryptjs": "^3.0.3",
-    "bullmq": "6.7.10",
+    "bullmq": "6.7.12",
     "clamscan": "^2.4.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
