@@ -1,3 +1,4 @@
+import { STRIPE_API_VERSION } from "@/lib/billing/stripe-config";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/lib/auth";
@@ -132,7 +133,7 @@ export async function POST() {
         return NextResponse.json({ error: "Stripe is not fully configured.", code: "PROVIDER_NOT_CONFIGURED" }, { status: 500 });
       }
 
-      const stripe = new Stripe(stripeSecretKey, { apiVersion: "2026-03-25.dahlia" });
+      const stripe = new Stripe(stripeSecretKey, { apiVersion: STRIPE_API_VERSION });
       const customerId = workspace.billingProviderId?.startsWith("cus_")
         ? workspace.billingProviderId
         : (
@@ -252,7 +253,7 @@ export async function PATCH(req: Request) {
         return NextResponse.json({ error: "Missing Stripe checkout session ID.", code: "INVALID_REQUEST" }, { status: 400 });
       }
 
-      const stripe = new Stripe(stripeSecretKey, { apiVersion: "2026-03-25.dahlia" });
+      const stripe = new Stripe(stripeSecretKey, { apiVersion: STRIPE_API_VERSION });
       const checkoutSession = await stripe.checkout.sessions.retrieve(checkoutSessionId, {
         expand: ["setup_intent", "setup_intent.payment_method"],
       });

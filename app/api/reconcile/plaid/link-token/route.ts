@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireReconAccess } from "@/lib/reconciliation/access";
-import { Products, CountryCode } from "plaid";
+import { Products, CountryCode } from "plaid/legacy";
 import { getPlaidClient } from "@/lib/reconciliation/plaid-client";
 
 export async function POST() {

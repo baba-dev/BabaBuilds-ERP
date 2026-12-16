@@ -13,6 +13,9 @@ const withSerwist = withSerwistInit({
 
 const nextConfig: NextConfig = {
   output: 'standalone', // Drastically reduces Node.js memory footprint on VPS
+  // ExcelJS loads unzipper's S3 adapter only for remote archives. Keep the
+  // native require lazy so local workbook imports need no AWS client.
+  serverExternalPackages: ['exceljs'],
   compress: false,      // Offload GZIP/Brotli compression to NGINX for CPU efficiency
   // Invoice PDF fonts are read from disk at runtime, so the standalone trace must ship them.
   outputFileTracingIncludes: {

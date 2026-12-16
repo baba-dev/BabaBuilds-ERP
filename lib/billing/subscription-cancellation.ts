@@ -2,6 +2,7 @@ import 'server-only';
 
 import Razorpay from 'razorpay';
 import Stripe from 'stripe';
+import { STRIPE_API_VERSION } from '@/lib/billing/stripe-config';
 
 import { prisma } from '@/lib/prisma';
 import { logActivity } from '@/lib/security/activity-log';
@@ -64,7 +65,7 @@ async function scheduleStripeCancellation(workspace: CancellationWorkspace): Pro
     );
   }
 
-  const stripe = new Stripe(secret, { apiVersion: '2026-03-25.dahlia' });
+  const stripe = new Stripe(secret, { apiVersion: STRIPE_API_VERSION });
   const subscription = await stripe.subscriptions.retrieve(subscriptionId);
   const customerId =
     typeof subscription.customer === 'string'

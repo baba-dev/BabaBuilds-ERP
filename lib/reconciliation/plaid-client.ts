@@ -1,4 +1,4 @@
-import { Configuration, PlaidApi, PlaidEnvironments } from "plaid";
+import { Configuration, PlaidApi, PlaidEnvironments } from "plaid/legacy";
 
 export function getPlaidClient(): PlaidApi | null {
   const clientId = process.env.PLAID_CLIENT_ID?.trim();

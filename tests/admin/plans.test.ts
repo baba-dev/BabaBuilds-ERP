@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { effectiveAccess, planChange, type WorkspacePlanState } from "@/lib/admin/plans";
 import { hasFullPaidFeatures } from "@/lib/entitlements";
 
@@ -8,13 +8,17 @@ const free: WorkspacePlanState = { subscriptionStatus: "FREE", planTier: "FREE",
 const ok = (r: ReturnType<typeof planChange>) => { if ("error" in r) throw new Error(r.error); return r.data as Record<string, unknown>; };
 
 describe("plan changes", () => {
-  it("setting a plan sets the end date, which is what actually grants paid access", () => {
+  it("setting a plan sets the end date, which is what actually grants paid access", ({ onTestFinished }) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());
+    onTestFinished(() => { clock.mockRestore(); });
     const data = ok(planChange({ action: "SET_PLAN", plan: "PRO" }, free, NOW));
     expect(data).toMatchObject({ subscriptionStatus: "PRO", planTier: "PRO", planInterval: "MONTHLY" });
     expect((data.subscriptionEndsAt as Date).getTime()).toBe(day(30).getTime());
     // The app's own rule agrees: this workspace now has paid features. (The old action left the end date empty and granted nothing.)
     expect(hasFullPaidFeatures({ planTier: "PRO", subscriptionStatus: "PRO", subscriptionEndsAt: data.subscriptionEndsAt as Date })).toBe(true);
     expect(hasFullPaidFeatures({ planTier: "PRO", subscriptionStatus: "PRO", subscriptionEndsAt: null })).toBe(false);
+    clock.mockReturnValue(day(30).getTime());
+    expect(hasFullPaidFeatures({ planTier: "PRO", subscriptionStatus: "PRO", subscriptionEndsAt: data.subscriptionEndsAt as Date })).toBe(false);
   });
 
   it("uses the interval for the length unless days are given, and rejects silly lengths", () => {

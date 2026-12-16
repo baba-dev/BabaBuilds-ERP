@@ -11,6 +11,7 @@
  *  - Only called for PRO-tier workspaces (enforced by caller).
  */
 
+import { STRIPE_API_VERSION } from '@/lib/billing/stripe-config';
 import Stripe from 'stripe';
 
 /**
@@ -94,8 +95,7 @@ export async function generateStripePaymentLink(
 /** Internal: executes the 3-step Stripe API chain */
 async function _createStripeLink(params: StripePaymentLinkParams): Promise<{ url: string; linkId: string } | null> {
   const stripe = new Stripe(params.tenantSecretKey, {
-    // Use the latest stable API version
-    apiVersion: '2026-03-25.dahlia',
+    apiVersion: STRIPE_API_VERSION,
   });
 
   const unitAmount = toSmallestUnit(params.amount, params.currency);

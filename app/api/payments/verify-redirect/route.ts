@@ -1,3 +1,4 @@
+import { STRIPE_API_VERSION } from "@/lib/billing/stripe-config";
 import { NextResponse, type NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import Stripe from "stripe";
@@ -60,7 +61,7 @@ export async function GET(req: NextRequest) {
       const { decrypt } = await import('@/lib/encryption');
       const decryptedSecret = decrypt(invoice.workspace.businessProfile.stripeSecretKey);
       
-      const stripe = new Stripe(decryptedSecret, { apiVersion: '2026-03-25.dahlia' as Stripe.LatestApiVersion });
+      const stripe = new Stripe(decryptedSecret, { apiVersion: STRIPE_API_VERSION });
       const session = await stripe.checkout.sessions.retrieve(sessionId);
 
       const expectedAmount = toSmallestUnit(Number(invoice.grandTotal), invoice.workspace.baseCurrency ?? "INR");
