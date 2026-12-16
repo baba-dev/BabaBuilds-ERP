@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { mkdtemp, cp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -87,6 +88,17 @@ async function nativeChecks() {
   return png;
 }
 
+async function checkPackagedWorkbook(dir) {
+  // Resolve from the isolated release, so the build checkout cannot supply a missing dependency.
+  const requireFromRelease = createRequire(path.join(dir, "server.js"));
+  const { Workbook } = requireFromRelease("exceljs");
+  const source = new Workbook();
+  source.addWorksheet("Report").addRow(["INV-001", 42.25]);
+  const copy = new Workbook();
+  await copy.xlsx.load(await source.xlsx.writeBuffer());
+  assert.equal(copy.getWorksheet("Report").getCell("B1").value, 42.25, "Packaged ExcelJS round trip");
+}
+
 async function get(base, route, expectedStatus = 200) {
   const response = await fetch(base + route, { redirect: "manual", signal: AbortSignal.timeout(10000), headers: { "Cache-Control": "no-cache" } });
   assert.equal(response.status, expectedStatus, route + " HTTP " + response.status);
@@ -106,6 +118,7 @@ async function main() {
   let log = "";
   try {
     await cp(standalone, temp, { recursive: true, force: true });
+    await checkPackagedWorkbook(temp);
     await cp(path.join(root, ".next/static"), path.join(temp, ".next/static"), { recursive: true, force: true });
     await cp(sourcePublic, path.join(temp, "public"), { recursive: true, force: true });
     await writeFile(path.join(temp, "public/__node26_smoke.png"), png);
