@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { signIn } from "next-auth/react";
 import { startRegistration } from "@simplewebauthn/browser";
-import { KeyRound, Lock, ShieldCheck, Smartphone, Trash2, Chrome, RefreshCw, Pencil } from "lucide-react";
+import { KeyRound, Lock, ShieldCheck, Smartphone, Trash2, Globe, RefreshCw, Pencil } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -57,7 +57,7 @@ export default function AccountSecurityPage() {
 
   const loginMethods = useMemo(() => [
     { label: "Password", connected: Boolean(data?.password.configured), icon: Lock, detail: data?.password.configured ? `Updated ${formatDate(data.password.updatedAt)}` : "No password set" },
-    { label: "Google", connected: Boolean(data?.google.connected), icon: Chrome, detail: data?.google.connected ? `${data.google.accounts.length} Google account${data.google.accounts.length === 1 ? "" : "s"} connected` : "Not connected" },
+    { label: "Google", connected: Boolean(data?.google.connected), icon: Globe, detail: data?.google.connected ? `${data.google.accounts.length} Google account${data.google.accounts.length === 1 ? "" : "s"} connected` : "Not connected" },
     { label: "Passkeys", connected: Boolean(data?.passkeys.length), icon: KeyRound, detail: `${data?.passkeys.length ?? 0} registered` },
   ], [data]);
 
@@ -175,7 +175,7 @@ export default function AccountSecurityPage() {
       </Card>
 
       <Card>
-        <CardHeader><CardTitle className="flex items-center gap-2"><Chrome className="h-5 w-5" />Google sign-in</CardTitle><CardDescription>Connect OAuth sign-in. Google can only be disconnected when password or a passkey remains.</CardDescription></CardHeader>
+        <CardHeader><CardTitle className="flex items-center gap-2"><Globe className="h-5 w-5" />Google sign-in</CardTitle><CardDescription>Connect OAuth sign-in. Google can only be disconnected when password or a passkey remains.</CardDescription></CardHeader>
         <CardContent className="flex flex-wrap gap-3">
           <Button onClick={() => void signIn("google", { callbackUrl: "/settings/security" })} disabled={data?.google.connected}>Connect Google</Button>
           <Button variant="outline" onClick={() => void disconnectGoogle()} disabled={!data?.google.connected || !data?.guardrails.canDisconnectGoogle}>Disconnect Google</Button>

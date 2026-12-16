@@ -1,3 +1,4 @@
+import { STRIPE_API_VERSION } from '@/lib/billing/stripe-config';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
@@ -109,11 +110,11 @@ export async function POST(request: Request, context: { params: Promise<{ slug: 
     }
 
     const Stripe = (await import('stripe')).default;
-    const stripe = new Stripe(decrypt(profileSecrets.stripeSecretKey!), { apiVersion: '2026-03-25.dahlia' });
+    const stripe = new Stripe(decrypt(profileSecrets.stripeSecretKey!), { apiVersion: STRIPE_API_VERSION });
     const cur = currency.toLowerCase();
     const base = process.env.NEXTAUTH_URL ?? '';
     const session = await stripe.checkout.sessions.create({
-      payment_method_types: ['card'],
+      allowed_payment_method_types: ['card'],
       line_items: [
         ...priced.lines.map((l) => ({ price_data: { currency: cur, unit_amount: toMinorUnits(l.unitPrice, currency), product_data: { name: l.name, description: `SKU ${l.sku}` } }, quantity: l.quantity })),
         ...(priced.tax > 0 ? [{ price_data: { currency: cur, unit_amount: toMinorUnits(priced.tax, currency), product_data: { name: 'GST' } }, quantity: 1 }] : []),

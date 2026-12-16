@@ -1,3 +1,4 @@
+import { STRIPE_API_VERSION } from '@/lib/billing/stripe-config';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
@@ -30,7 +31,7 @@ export async function POST(request: Request, context: { params: Promise<{ slug: 
     if (!secret) return NextResponse.json({ error: 'Workspace not configured.' }, { status: 400 });
 
     const Stripe = (await import('stripe')).default;
-    const stripe = new Stripe(decrypt(secret), { apiVersion: '2026-03-25.dahlia' });
+    const stripe = new Stripe(decrypt(secret), { apiVersion: STRIPE_API_VERSION });
     const session = await stripe.checkout.sessions.retrieve(sessionId);
     if (session.metadata?.shopOrderId !== order.id) return NextResponse.json({ error: 'This payment does not belong to the order.' }, { status: 400 });
     if (session.payment_status !== 'paid') return NextResponse.json({ error: 'The payment has not been completed.', code: 'NOT_PAID' }, { status: 409 });

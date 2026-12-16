@@ -1,3 +1,4 @@
+import { STRIPE_API_VERSION } from "@/lib/billing/stripe-config";
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import type { Prisma } from "@prisma/client";
@@ -162,7 +163,7 @@ export async function POST(req: Request) {
 
   const rawBody = await req.text();
   const stripe = new Stripe(process.env.STRIPE_WEBHOOK_VERIFY_KEY ?? "sk_test_webhook_verify_placeholder", {
-    apiVersion: "2026-03-25.dahlia",
+    apiVersion: STRIPE_API_VERSION,
   });
 
   let event: Stripe.Event;
