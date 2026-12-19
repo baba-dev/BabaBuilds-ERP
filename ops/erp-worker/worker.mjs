@@ -382,6 +382,7 @@ async function publishReportPending() {
   const result = await pool.query(
     'SELECT "id" FROM "ErpJobDelivery" WHERE ($1::text=$5 OR "workspaceId"=$1) ' +
     'AND "eventKind"=$2 AND "channel"=$3 AND "status"=$4 ' +
+    'AND "externalAttemptedAt" IS NULL ' +
     'AND "nextAttemptAt"<=NOW() ORDER BY "nextAttemptAt" ASC LIMIT 40',
     [reportWorkspace, 'scheduled_report_email_v1', 'REPORT_EMAIL', 'PENDING', 'SITEWIDE'],
   );
@@ -401,7 +402,7 @@ async function publishNotificationPending() {
   const rows = await pool.query(
     'SELECT "id" FROM "ErpJobDelivery" WHERE "status"=$1 ' +
     'AND ($2::text IS NULL OR "workspaceId"=$2) ' +
-    'AND "nextAttemptAt"<=NOW() ' +
+    'AND "nextAttemptAt"<=NOW() AND "externalAttemptedAt" IS NULL ' +
     'AND (("channel"=$3 AND "eventKind"=$6) OR ("channel"=$4 AND "eventKind"=$7)) ' +
     'ORDER BY "nextAttemptAt" ASC LIMIT $5',
     ['PENDING', notificationFlags.sitewide ? null : notificationFlags.workspaceId,

@@ -70,6 +70,7 @@ describe('Phase 5 delivery ledger guards', () => {
     const filter = m.updateMany.mock.calls[0][0];
     expect(filter.where).toEqual({
       id: 'phase5delivery00001', status: 'PENDING', nextAttemptAt: { lte: now },
+      externalAttemptedAt: null,
     });
     expect(filter.data).toMatchObject({ status: 'CLAIMED', attempts: { increment: 1 } });
     m.updateMany.mockResolvedValueOnce({ count: 0 });
