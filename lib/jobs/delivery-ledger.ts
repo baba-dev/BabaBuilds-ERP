@@ -89,7 +89,7 @@ export async function claimDelivery(
   }
   const token = randomUUID();
   const updated = await db.erpJobDelivery.updateMany({
-    where: { id, status: 'PENDING', nextAttemptAt: { lte: now } },
+    where: { id, status: 'PENDING', nextAttemptAt: { lte: now }, externalAttemptedAt: null },
     data: {
       status: 'CLAIMED', claimToken: token,
       leaseExpiresAt: new Date(now.getTime() + 120_000),

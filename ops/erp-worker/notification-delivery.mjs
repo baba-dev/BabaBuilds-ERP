@@ -197,6 +197,8 @@ export async function processNotificationDelivery(pool, id, flags = workerNotifi
     'UPDATE "ErpJobDelivery" SET "status"=$2,"claimToken"=$3,' +
     '"leaseExpiresAt"=NOW()+INTERVAL \'120 seconds\',"attempts"="attempts"+1,' +
     '"updatedAt"=NOW() WHERE "id"=$1 AND "status"=$4 AND "nextAttemptAt"<=NOW() ' +
+    // A row that already has an external attempt is never claimable, whatever its status says.
+    'AND "externalAttemptedAt" IS NULL ' +
     'AND ($5::text IS NULL OR "workspaceId"=$5) ' +
     'AND (("channel"=$6 AND "eventKind"=$8) OR ("channel"=$7 AND "eventKind"=$9)) RETURNING *',
     [id, 'CLAIMED', randomUUID(), 'PENDING',

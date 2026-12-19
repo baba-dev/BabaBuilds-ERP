@@ -163,6 +163,8 @@ export async function processReportDelivery(pool, id, scope = workerReportFlag()
     'UPDATE "ErpJobDelivery" SET "status"=$2,"claimToken"=$3,' +
     '"leaseExpiresAt"=NOW()+INTERVAL \'120 seconds\',"attempts"="attempts"+1,' +
     '"updatedAt"=NOW() WHERE "id"=$1 AND "status"=$4 AND "nextAttemptAt"<=NOW() ' +
+    // A row that already has an external attempt is never claimable, whatever its status says.
+    'AND "externalAttemptedAt" IS NULL ' +
     'AND ($5::text=$8 OR "workspaceId"=$5) ' +
     'AND "eventKind"=$6 AND "channel"=$7 RETURNING *',
     [id, 'CLAIMED', randomUUID(), 'PENDING', scope, KIND, 'REPORT_EMAIL', 'SITEWIDE'],

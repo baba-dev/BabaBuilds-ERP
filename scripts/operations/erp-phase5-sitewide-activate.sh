@@ -10,7 +10,7 @@ marker=/var/lib/bababuilds-erp/phase5/sitewide-activated.sha
 runtime=$(readlink -f /opt/bababuilds-erp/releases/current)
 [[ -f $state && ! -L $state && $(cat "$state") == "$DEPLOY_SHA" ]] || stop 'immutable ERP web release not yet active'
 [[ $runtime =~ ^/opt/bababuilds-erp/releases/sha-$DEPLOY_SHA-[0-9]{8}T[0-9]{6}Z/runtime$ ]] || stop 'unexpected release pointer'
-for file in erp-worker.mjs notification-delivery.mjs report-delivery.mjs; do
+for file in erp-worker.mjs notification-delivery.mjs report-delivery.mjs diagnostics.mjs; do
   [[ -s "$runtime/$file" && ! -L "$runtime/$file" ]] || stop 'worker component missing'
 done
 if [[ -e $marker ]]; then
@@ -24,6 +24,12 @@ if [[ -e $marker ]]; then
   exec /usr/local/sbin/erp-phase5-worker-sync
 fi
 
+# A previously activated host without its receipt is a blocked recovery, never permission
+# to activate again.
+if [[ -e /etc/systemd/system/bababuilds-erp-worker.service.d/zz-erp-phase5-sitewide.conf ||
+  -L /etc/systemd/system/bababuilds-erp-worker.service.d/zz-erp-phase5-sitewide.conf ]]; then
+  stop 'ERP_PHASE5_RECEIPT_MISSING_ON_ACTIVATED_HOST: sitewide drop-in exists without a receipt'
+fi
 for unit in bababuilds-erp.service bababuilds-erp-worker.service postgresql@17-main.service \
   bababuilds-erp-redis-job.service menuminute-web.service menuminute-worker.service clubkeep-web.service; do
   [[ $(systemctl is-active "$unit" 2>/dev/null) == active ]] || stop "unhealthy service $unit"

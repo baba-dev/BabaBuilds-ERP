@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+F=$FAKE; sql=${*: -1}
+case $sql in
+  *externalAttemptedAt*) cat "$F/attempted";;
+  *"'CLAIMED'"*) cat "$F/claims";;
+  *"'PENDING'"*) cat "$F/pending";;
+esac

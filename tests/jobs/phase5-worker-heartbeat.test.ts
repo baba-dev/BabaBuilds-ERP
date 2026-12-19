@@ -26,8 +26,9 @@ describe('Phase 5 worker liveness, isolated Redis and health safety', () => {
     const health = fs.readFileSync('lib/jobs/ops-health.ts', 'utf8');
     expect(worker).toContain("prefix + ':worker:heartbeat'");
     expect(worker).toContain('HEARTBEAT_TTL_MS = 35_000');
-    expect(worker).toContain("await client.set(heartbeatKey");
-    expect(worker).toContain('await heartbeat(reconcilerHealthy)');
+    expect(worker).toContain(".set(heartbeatKey, status + ':' + now, 'PX', HEARTBEAT_TTL_MS)");
+    expect(worker).toContain('queue.getBackend().client');
+    expect(worker).toContain('beat = await heartbeat(reconcilerHealthy)');
     expect(health).toContain("config.namespace + ':jobs:worker:heartbeat'");
     expect(health).not.toContain('payloadJson');
   });

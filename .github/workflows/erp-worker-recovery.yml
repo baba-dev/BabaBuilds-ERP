@@ -1,0 +1,163 @@
+name: ERP worker protected recovery
+
+# Starts the ERP worker ONLY for an already approved installation, for the exact latest
+# reviewed main SHA, after a person reviewed the aggregate delivery backlog. Never runs on a
+# pull request or automatically. Web, other applications, PostgreSQL data and Redis are not
+# touched; no queue is flushed and nothing is resent.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full SHA of the latest main commit whose web release is active"
+        type: string
+        required: true
+      approved_pending:
+        description: "Reviewed count of due PENDING external deliveries (live count may only be lower)"
+        type: string
+        required: true
+      approved_attempted_unresolved:
+        description: "Reviewed count of attempted-but-unresolved deliveries (live count may only be lower)"
+        type: string
+        required: true
+      confirm_recovery:
+        description: "I reviewed the aggregate backlog preflight and approve starting the worker for this SHA"
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  statuses: write
+
+concurrency:
+  group: erp-immutable-production
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    name: Verify exact latest main, successful web promotion and reviewed inputs
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      backlog_pending: ${{ steps.verify.outputs.backlog_pending }}
+      backlog_attempted: ${{ steps.verify.outputs.backlog_attempted }}
+    steps:
+      - name: Check inputs, main and the verified web promotion
+        id: verify
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const sha = context.payload.inputs.sha;
+            const pending = context.payload.inputs.approved_pending;
+            const attempted = context.payload.inputs.approved_attempted_unresolved;
+            if (context.payload.inputs.confirm_recovery !== "true") throw Error("Recovery not confirmed");
+            if (!/^[a-f0-9]{40}$/.test(sha)) throw Error("A full lowercase SHA is required");
+            if (!/^[0-9]{1,9}$/.test(pending) || !/^[0-9]{1,9}$/.test(attempted)) throw Error("Approved counts must be integers");
+            const ref = await github.rest.git.getRef({ owner, repo, ref: "heads/main" });
+            if (ref.data.object.sha !== sha) throw Error("Not the latest reviewed main; recovery is bound to one SHA");
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              owner, repo, workflow_id: "deploy.yml", head_sha: sha, status: "completed", per_page: 50
+            });
+            const trusted = runs.filter(r => r.conclusion === "success" && r.head_branch === "main" &&
+              r.head_repository.full_name === owner + "/" + repo);
+            let promoted = false;
+            for (const run of trusted) {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, { owner, repo, run_id: run.id, per_page: 100 });
+              if (jobs.some(j => j.name === "Deploy verified ARM64 release to ERP systemd" && j.conclusion === "success")) promoted = true;
+            }
+            if (!promoted) throw Error("No verified successful web promotion for this SHA");
+            core.setOutput("sha", sha);
+            core.setOutput("backlog_pending", pending);
+            core.setOutput("backlog_attempted", attempted);
+
+  recover:
+    name: Start the worker once for the fixed active SHA
+    needs: authorize
+    runs-on: ubuntu-24.04
+    environment: erp-production
+    timeout-minutes: 20
+    env:
+      DEPLOY_SHA: ${{ needs.authorize.outputs.sha }}
+      BACKLOG_PENDING: ${{ needs.authorize.outputs.backlog_pending }}
+      BACKLOG_ATTEMPTED: ${{ needs.authorize.outputs.backlog_attempted }}
+      RECOVERY_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout reviewed recovery operators from the verified SHA
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.authorize.outputs.sha }}
+          persist-credentials: false
+      - name: Recheck that the SHA is still the latest main
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const ref = await github.rest.git.getRef({ owner, repo, ref: "heads/main" });
+            if (ref.data.object.sha !== process.env.DEPLOY_SHA) throw Error("Main advanced; recovery is bound to the reviewed SHA");
+      - name: Copy reviewed recovery operators
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          source: scripts/operations/erp-phase5-worker-sync.sh,scripts/operations/erp-worker-hold.sh
+          target: /tmp/erp-worker-recovery-${{ needs.authorize.outputs.sha }}
+          strip_components: 2
+      - name: Recover the worker (single start, immediate recheck, verified handoff)
+        id: recover
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_SHA,BACKLOG_PENDING,BACKLOG_ATTEMPTED,RECOVERY_RUN_ID
+          command_timeout: 15m
+          script_stop: true
+          script: |
+            set -euo pipefail
+            [[ "$DEPLOY_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 1
+            [[ "$BACKLOG_PENDING" =~ ^[0-9]{1,9}$ && "$BACKLOG_ATTEMPTED" =~ ^[0-9]{1,9}$ ]] || exit 1
+            dir="/tmp/erp-worker-recovery-$DEPLOY_SHA"
+            sync="$dir/erp-phase5-worker-sync.sh"
+            hold="$dir/erp-worker-hold.sh"
+            for f in "$sync" "$hold"; do test -f "$f"; test ! -L "$f"; done
+            test "$(sudo -n git hash-object "$sync")" = "d7f5e9e0dc8ad8f66e157c01f6712be106bd1c1a" || { echo ERP_PHASE5_WORKER_SYNC_OPERATOR_BLOB_MISMATCH; exit 1; }
+            test "$(sudo -n git hash-object "$hold")" = "2b47f8ef54b3650bff3b4af1afd330be0acb85a1" || { echo ERP_WORKER_HOLD_OPERATOR_BLOB_MISMATCH; exit 1; }
+            sudo -n install -o root -g root -m 0750 "$hold" /usr/local/sbin/erp-worker-hold
+            sudo -n install -o root -g root -m 0750 "$sync" /usr/local/sbin/erp-phase5-worker-sync
+            sudo -n env DEPLOY_SHA="$DEPLOY_SHA" WORKER_SYNC_MODE=recover RECOVERY_RUN_ID="$RECOVERY_RUN_ID" \
+              RECOVERY_APPROVED_BACKLOG="pending=$BACKLOG_PENDING attempted_unresolved=$BACKLOG_ATTEMPTED" \
+              /usr/local/sbin/erp-phase5-worker-sync
+            rm -f -- "$sync" "$hold"
+            rmdir -- "$dir" 2>/dev/null || true
+      - name: Stop an unverified candidate if recovery was interrupted or failed
+        if: ${{ always() && steps.recover.outcome != 'success' && steps.recover.outcome != 'skipped' }}
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_SHA
+          command_timeout: 4m
+          script: |
+            set -uo pipefail
+            if [[ -x /usr/local/sbin/erp-worker-hold ]]; then
+              sudo -n /usr/local/sbin/erp-worker-hold check-unverified "$DEPLOY_SHA"; rc=$?
+              [[ $rc == 0 || $rc == 2 ]] || exit "$rc"
+            fi
+      - name: Record the recovery outcome for this SHA
+        if: ${{ always() }}
+        uses: actions/github-script@v9
+        env:
+          RESULT: ${{ steps.recover.outcome }}
+        with:
+          script: |
+            const ok = process.env.RESULT === "success";
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner, repo: context.repo.repo, sha: process.env.DEPLOY_SHA,
+              state: ok ? "success" : "failure", context: "ERP worker handoff",
+              description: ok ? "Worker recovered and verified (protected recovery)" : "Worker recovery did not verify: " + process.env.RESULT,
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });

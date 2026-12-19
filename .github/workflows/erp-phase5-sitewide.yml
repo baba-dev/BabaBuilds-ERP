@@ -10,6 +10,7 @@ on:
 permissions:
   contents: read
   actions: read
+  statuses: write
 
 concurrency:
   group: erp-phase5-sitewide-cutover
@@ -75,10 +76,11 @@ jobs:
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_KEY }}
-          source: scripts/operations/erp-phase5-sitewide-activate.sh,scripts/operations/erp-phase5-sitewide-pause.sh,scripts/operations/erp-phase5-worker-sync.sh
+          source: scripts/operations/erp-phase5-sitewide-activate.sh,scripts/operations/erp-phase5-sitewide-pause.sh,scripts/operations/erp-phase5-worker-sync.sh,scripts/operations/erp-worker-hold.sh
           target: /tmp/erp-phase5-sitewide-${{ needs.provenance.outputs.sha }}
           strip_components: 2
       - name: Activate sitewide once or sync the matching ERP worker on subsequent deploys
+        id: handoff
         uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.HOST }}
@@ -93,24 +95,82 @@ jobs:
             candidate="/tmp/erp-phase5-sitewide-$DEPLOY_SHA/erp-phase5-sitewide-activate.sh"
             test -f "$candidate"
             test ! -L "$candidate"
-            test "$(sudo -n git hash-object "$candidate")" = "d21f35bbf21f40a4170351d200c95d621fe755d2" || {
+            test "$(sudo -n git hash-object "$candidate")" = "d1f0427aa7e1886548062beb44084274bc13d4ba" || {
               echo ERP_PHASE5_SITEWIDE_OPERATOR_BLOB_MISMATCH; exit 1;
             }
             pause="/tmp/erp-phase5-sitewide-$DEPLOY_SHA/erp-phase5-sitewide-pause.sh"
             test -f "$pause"
             test ! -L "$pause"
-            test "$(sudo -n git hash-object "$pause")" = "5e7b277517d1a516b23fd9d30ced6537c0d3677b" || {
+            test "$(sudo -n git hash-object "$pause")" = "30d6f6d471830e5883633ddb5d41856b57b1d298" || {
               echo ERP_PHASE5_SITEWIDE_PAUSE_OPERATOR_BLOB_MISMATCH; exit 1;
             }
             sync="/tmp/erp-phase5-sitewide-$DEPLOY_SHA/erp-phase5-worker-sync.sh"
             test -f "$sync"
             test ! -L "$sync"
-            test "$(sudo -n git hash-object "$sync")" = "20a1dfd43023dc14668a1bd96ece38440544d5fd" || {
+            test "$(sudo -n git hash-object "$sync")" = "d7f5e9e0dc8ad8f66e157c01f6712be106bd1c1a" || {
               echo ERP_PHASE5_WORKER_SYNC_OPERATOR_BLOB_MISMATCH; exit 1;
             }
+            hold="/tmp/erp-phase5-sitewide-$DEPLOY_SHA/erp-worker-hold.sh"
+            test -f "$hold"
+            test ! -L "$hold"
+            test "$(sudo -n git hash-object "$hold")" = "2b47f8ef54b3650bff3b4af1afd330be0acb85a1" || {
+              echo ERP_WORKER_HOLD_OPERATOR_BLOB_MISMATCH; exit 1;
+            }
+            sudo -n install -o root -g root -m 0750 "$hold" /usr/local/sbin/erp-worker-hold
             sudo -n install -o root -g root -m 0750 "$sync" /usr/local/sbin/erp-phase5-worker-sync
             sudo -n install -o root -g root -m 0750 "$pause" /usr/local/sbin/erp-phase5-sitewide-pause
             sudo -n install -o root -g root -m 0750 "$candidate" /usr/local/sbin/erp-phase5-sitewide-activate
             sudo -n env DEPLOY_SHA="$DEPLOY_SHA" /usr/local/sbin/erp-phase5-sitewide-activate
-            rm -f -- "$candidate" "$pause" "$sync"
+            rm -f -- "$candidate" "$pause" "$sync" "$hold"
             rmdir -- "/tmp/erp-phase5-sitewide-$DEPLOY_SHA" 2>/dev/null || true
+
+      # Bounded independent check: if the handoff did not verify, a candidate that may
+      # still be running under the hold is stopped (bounded) and the hold is kept.
+      - name: Stop an unverified worker candidate left by an interrupted handoff
+        if: ${{ always() && steps.handoff.outcome != 'success' && steps.handoff.outcome != 'skipped' }}
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_SHA
+          command_timeout: 4m
+          script: |
+            set -uo pipefail
+            [[ "$DEPLOY_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 1
+            if [[ -x /usr/local/sbin/erp-worker-hold ]]; then
+              sudo -n /usr/local/sbin/erp-worker-hold check-unverified "$DEPLOY_SHA"
+              rc=$?
+              [[ $rc == 0 || $rc == 2 ]] || exit "$rc"
+            fi
+
+      # The web promotion already succeeded (see the provenance job). The worker handoff is
+      # reported separately and never inferred from the web result.
+      - name: Publish SHA-keyed release summary and worker status
+        if: ${{ always() }}
+        uses: actions/github-script@v9
+        env:
+          HANDOFF_RESULT: ${{ steps.handoff.outcome }}
+        with:
+          script: |
+            const sha = process.env.DEPLOY_SHA;
+            const outcome = process.env.HANDOFF_RESULT;
+            const verified = outcome === "success";
+            const worker = verified ? "verified (matching release, two healthy cycles, receipt committed)"
+              : outcome === "failure" ? "NOT verified (recovery required or rollout failed; see the handoff log)"
+              : "incomplete (handoff " + (outcome || "did not run") + ")";
+            await core.summary
+              .addHeading("ERP release " + sha.slice(0, 12))
+              .addTable([
+                [{data: "Component", header: true}, {data: "Status", header: true}],
+                ["Web release", "promoted and healthy (provenance job)"],
+                ["Worker", worker],
+                ["Backlog and recovery detail", "aggregate counts are in the handoff step log; recovery uses the protected recovery workflow"],
+              ]).write();
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner, repo: context.repo.repo, sha,
+              state: verified ? "success" : "failure",
+              context: "ERP worker handoff",
+              description: verified ? "Worker verified on this release" : "Worker unverified: " + (outcome || "no result"),
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });

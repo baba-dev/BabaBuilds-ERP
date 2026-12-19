@@ -108,6 +108,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 15
+      redis_jobs:
+        image: redis:7
+        ports:
+          - 6387:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v7
         with:
@@ -125,6 +134,41 @@ jobs:
           python3 ops/erp-release/package.py build \
             --sha "${{ needs.provenance.outputs.sha }}" \
             --dest "$RUNNER_TEMP/erp-release"
+      # The exact verified archive is extracted OUTSIDE the checkout with a scrubbed environment and
+      # executed against disposable PostgreSQL 17 + jobs Redis (loopback 6387). A healthy web build that
+      # is missing only the worker driver fails here. No production endpoint, env file, email, push,
+      # render or cron is reachable. Evidence is bound to the archive digest and git SHA.
+      - name: Execute packaged worker from the verified archive (Redis 7)
+        run: |
+          python3 ops/erp-release/package.py verify \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --sha "${{ needs.provenance.outputs.sha }}"
+          node scripts/ci/worker-artifact-smoke.mjs run \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --sha "${{ needs.provenance.outputs.sha }}" \
+            --out "$RUNNER_TEMP/erp-release/worker-smoke.json"
+          node scripts/ci/worker-artifact-smoke.mjs verify-evidence \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --evidence "$RUNNER_TEMP/erp-release/worker-smoke.json" \
+            --sha "${{ needs.provenance.outputs.sha }}"
+      # Production runs Redis 8. This lane records any version gap; it is advisory because the
+      # Redis 7 execution above is the mandatory gate and an image pull must not block a release.
+      - name: Execute packaged worker against Redis 8 (version-gap lane)
+        continue-on-error: true
+        run: |
+          docker rm -f erp-jobs-redis8 >/dev/null 2>&1 || true
+          for i in $(seq 1 20); do ss -ltn | grep -q ':6387 ' || break; sleep 1; done
+          docker run -d --name erp-jobs-redis8 -p 127.0.0.1:6387:6379 redis:8 redis-server --save "" --appendonly no
+          for i in $(seq 1 30); do docker exec erp-jobs-redis8 redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 1; done
+          node scripts/ci/worker-artifact-smoke.mjs run \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --sha "${{ needs.provenance.outputs.sha }}" \
+            --out "$RUNNER_TEMP/worker-smoke-redis8.json"
+          docker rm -f erp-jobs-redis8 >/dev/null 2>&1 || true
       - uses: actions/upload-artifact@v7
         with:
           name: erp-arm64-${{ needs.provenance.outputs.sha }}
@@ -163,6 +207,15 @@ jobs:
             --manifest erp-release/manifest.json \
             --sha "$DEPLOY_SHA"
 
+      - name: Require worker evidence for the exact archive being transferred
+        run: |
+          test -f erp-release/worker-smoke.json && test ! -L erp-release/worker-smoke.json
+          node scripts/ci/worker-artifact-smoke.mjs verify-evidence \
+            --archive erp-release/erp-release.tar.gz \
+            --manifest erp-release/manifest.json \
+            --evidence erp-release/worker-smoke.json \
+            --sha "$DEPLOY_SHA"
+
       - name: Recheck that candidate still matches latest main
         uses: actions/github-script@v9
         with:
@@ -191,6 +244,42 @@ jobs:
           source: "ops/erp-release/systemd_promote.py"
           target: /tmp/erp-systemd-${{ needs.provenance.outputs.sha }}
           strip_components: 2
+
+      - name: Copy reviewed ERP-worker hold guard to ERP VPS
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          source: "scripts/operations/erp-worker-hold.sh"
+          target: /tmp/erp-worker-hold-${{ needs.provenance.outputs.sha }}
+          strip_components: 2
+
+      - name: Hold a failed or inactive worker before the shared runtime switch
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_SHA
+          command_timeout: 5m
+          script_stop: true
+          script: |
+            set -euo pipefail
+            [[ "$DEPLOY_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 1
+            incoming="/tmp/erp-worker-hold-$DEPLOY_SHA/erp-worker-hold.sh"
+            test -f "$incoming"
+            test ! -L "$incoming"
+            test "$(sudo -n git hash-object "$incoming")" = "2b47f8ef54b3650bff3b4af1afd330be0acb85a1" || {
+              echo ERP_WORKER_HOLD_OPERATOR_BLOB_MISMATCH; exit 1;
+            }
+            sudo -n install -o root -g root -m 0750 "$incoming" /usr/local/sbin/erp-worker-hold
+            # Worker-only: installs the ExecCondition guard and, for a failed or inactive
+            # worker, a root-owned hold. Preserves any prior mask or intentional stop. If the
+            # guard cannot be shown effective this step fails and the runtime is NOT switched.
+            sudo -n /usr/local/sbin/erp-worker-hold ensure
+            rm -f -- "$incoming"
+            rmdir -- "/tmp/erp-worker-hold-$DEPLOY_SHA" 2>/dev/null || true
 
       - name: Activate only ERP systemd service and verify Node26
         uses: appleboy/ssh-action@v1.2.5

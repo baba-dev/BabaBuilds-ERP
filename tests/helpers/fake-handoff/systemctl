@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -u
+F=$FAKE; R=$ERP_OPS_ROOT
+echo "systemctl $*" >> "$F/systemctl.log"
+unit_dir() { echo "$F/u/${1%.service}"; }
+get() { local f="$(unit_dir "$1")/$2"; [[ -f $f ]] && cat "$f" || echo "${3:-}"; }
+put() { mkdir -p "$(unit_dir "$1")"; printf '%s' "$3" > "$(unit_dir "$1")/$2"; }
+c=$1; shift
+case $c in
+  is-active) s=$(get "$1" active active); echo "$s"; [[ $s == active ]];;
+  is-enabled) get "$1" enabled enabled;;
+  daemon-reload) exit 0;;
+  reset-failed) [[ $(get "$1" active active) == failed ]] && put "$1" active inactive; exit 0;;
+  show)
+    value=false; [[ $1 == --value ]] && { value=true; shift; }
+    p=$2; u=$3; v=''
+    case $p in
+      MainPID) [[ $(get "$u" active active) == active ]] && v=$(get "$u" pid 4242) || v=0;;
+      InvocationID) v=$(get "$u" inv 00000000000000000000000000000001);;
+      NRestarts) v=$(get "$u" nrestarts 0)
+        if [[ $u == *worker* && $(cat "$F/start.mode" 2>/dev/null) == restarts && -f "$F/started" ]]; then put "$u" nrestarts $((v+1)); fi;;
+      Result) v=$(get "$u" result success);;
+      LoadState) v=$(get "$u" load loaded);;
+      Environment) v=$(get "$u" env '');;
+      ExecCondition) if [[ -f $R/etc/systemd/system/bababuilds-erp-worker.service.d/yz-erp-worker-start-guard.conf && ! -f $F/guard.ineffective ]]; then v='/usr/local/sbin/erp-worker-hold guard'; fi;;
+    esac
+    [[ $value == true ]] && echo "$v" || echo "$p=$v";;
+  start)
+    u=$1
+    if [[ $u == *worker* && -f $R/etc/systemd/system/bababuilds-erp-worker.service.d/yz-erp-worker-start-guard.conf ]]; then
+      ERP_BOOT_ID_FILE=$F/boot_id bash "$HOLDSCRIPT" guard >/dev/null 2>&1 || exit 0
+    fi
+    n=$(( $(cat "$F/pidseq" 2>/dev/null || echo 5000) + 1 )); echo $n > "$F/pidseq"
+    put "$u" pid "$n"; put "$u" inv "$(printf '%032x' "$n")"
+    case $(cat "$F/start.mode" 2>/dev/null || echo ok) in crash) put "$u" active failed; put "$u" pid 0;; *) put "$u" active active;; esac
+    touch "$F/started"
+    mkdir -p "$F/proc/$n"; ln -sfn "$FAKENODE" "$F/proc/$n/exe"; printf 'node\0%s\0' "$R/opt/bababuilds-erp/releases/current/erp-worker.mjs" > "$F/proc/$n/cmdline"
+    echo "$n" > "$F/last-pid";;
+  stop)
+    u=$1; put "$u" active inactive; put "$u" pid 0
+    put "$u" result "$(cat "$F/stop.mode" 2>/dev/null || echo success)"
+    [[ -f $F/claims.after-stop ]] && cp "$F/claims.after-stop" "$F/claims"
+    exit 0;;
+  restart) "$0" stop "$1"; "$0" start "$1";;
+  *) exit 0;;
+esac

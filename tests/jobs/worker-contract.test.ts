@@ -4,7 +4,7 @@ import fs from 'node:fs';
 describe('Phase 4 standalone worker guardrails', () => {
   const source = fs.readFileSync('ops/erp-worker/worker.mjs', 'utf8');
   it('is a different process from the Next.js API', () => {
-    expect(source).toContain("import { Queue, Worker } from 'bullmq'");
+    expect(source).toContain("import('bullmq')");
     expect(source).not.toContain('next/server');
     expect(source).not.toContain('lib/redis/client');
   });

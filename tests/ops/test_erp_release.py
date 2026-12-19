@@ -1,8 +1,11 @@
 """Safety tests for the Node 26 immutable ERP release manager."""
 from datetime import datetime, timedelta, timezone
 import io
+import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import tarfile
 import unittest
 from unittest.mock import patch
@@ -129,6 +132,98 @@ class PreflightSafetyTests(unittest.TestCase):
         good["pm2_env"]["pm_cwd"] = "/var/www/clubkeep/current"
         with self.assertRaises(RuntimeError):
             release_promote.snapshot_app(good, cfg)
+
+
+def write_pkg(folder, name, version="1.0.0", deps=None, main="index.js", body="module.exports = function () {};"):
+    target = folder / "node_modules" / name
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "package.json").write_text(json.dumps(
+        {"name": name, "version": version, "main": main, "dependencies": deps or {}}))
+    (target / main).write_text(body)
+
+
+def build_checkout(root, *, with_ioredis=True):
+    """A tiny checkout: bullmq lists ioredis only as an optional peer, the app installs it."""
+    root.mkdir(parents=True)
+    (root / "ops" / "erp-worker").mkdir(parents=True)
+    for name in ("worker", "notification-delivery", "report-delivery", "diagnostics"):
+        (root / "ops" / "erp-worker" / (name + ".mjs")).write_text("export {};\n")
+    write_pkg(root, "bullmq")
+    bull = root / "node_modules" / "bullmq" / "package.json"
+    bull.write_text(json.dumps({"name": "bullmq", "version": "1.0.0", "main": "index.js",
+                                "peerDependencies": {"ioredis": ">=5"},
+                                "peerDependenciesMeta": {"ioredis": {"optional": True}}}))
+    for name in ("pg", "nodemailer", "web-push"):
+        write_pkg(root, name)
+    if with_ioredis:
+        write_pkg(root, "ioredis", deps={"cluster-key-slot": "1.0.0"})
+        write_pkg(root, "cluster-key-slot")
+    (root / "package-lock.json").write_text(json.dumps({"packages": {
+        "node_modules/ioredis": {"version": "1.0.0"}}}))
+
+
+class WorkerRuntimePackagingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix="erp-pkg-test-"))
+        self.addCleanup(shutil.rmtree, self.temp, True)
+        self.root = self.temp / "checkout"
+        self.release = self.temp / "release"
+        self.release.mkdir()
+
+    def test_driver_is_staged_with_transitive_dependency_and_loads_from_release(self):
+        build_checkout(self.root)
+        release_package.package_worker_runtime(self.root, self.release)
+        self.assertTrue((self.release / "node_modules" / "ioredis" / "package.json").is_file())
+        self.assertTrue((self.release / "node_modules" / "cluster-key-slot" / "package.json").is_file())
+
+    def test_old_root_list_loses_the_driver(self):
+        build_checkout(self.root)
+        with patch.object(release_package, "WORKER_ROOTS", ("bullmq", "pg", "nodemailer", "web-push")):
+            with self.assertRaises(RuntimeError):
+                release_package.package_worker_runtime(self.root, self.release)
+
+    def test_missing_driver_in_checkout_fails_build(self):
+        build_checkout(self.root, with_ioredis=False)
+        with self.assertRaises(RuntimeError):
+            release_package.package_worker_runtime(self.root, self.release)
+
+    def test_missing_transitive_dependency_fails_build(self):
+        build_checkout(self.root)
+        shutil.rmtree(self.root / "node_modules" / "cluster-key-slot")
+        with self.assertRaises(RuntimeError):
+            release_package.package_worker_runtime(self.root, self.release)
+
+    def test_probe_rejects_driver_removed_after_staging_even_if_ancestor_has_it(self):
+        build_checkout(self.root)
+        release_package.package_worker_runtime(self.root, self.release)
+        shutil.rmtree(self.release / "node_modules" / "ioredis")
+        # An ancestor node_modules that could satisfy the import must not mask the gap.
+        write_pkg(self.temp, "ioredis")
+        with self.assertRaises(RuntimeError):
+            release_package.verify_worker_runtime(self.release, self.root)
+
+    def test_probe_rejects_missing_transitive_module_in_release(self):
+        build_checkout(self.root)
+        release_package.package_worker_runtime(self.root, self.release)
+        (self.release / "node_modules" / "ioredis" / "index.js").write_text(
+            "require('cluster-key-slot-gone'); module.exports = function () {};")
+        with self.assertRaises(RuntimeError):
+            release_package.verify_worker_runtime(self.release, self.root)
+
+    def test_missing_worker_module_fails(self):
+        build_checkout(self.root)
+        release_package.package_worker_runtime(self.root, self.release)
+        (self.release / "report-delivery.mjs").unlink()
+        with self.assertRaises(RuntimeError):
+            release_package.verify_worker_runtime(self.release, self.root)
+
+    def test_version_must_match_lockfile(self):
+        build_checkout(self.root)
+        release_package.package_worker_runtime(self.root, self.release)
+        (self.root / "package-lock.json").write_text(json.dumps({"packages": {
+            "node_modules/ioredis": {"version": "9.9.9"}}}))
+        with self.assertRaises(RuntimeError):
+            release_package.verify_worker_runtime(self.release, self.root)
 
 
 if __name__ == "__main__":
