@@ -48,7 +48,12 @@ const onCleanup = (name, fn) => { cleanups.push({ name, fn }); };
 
 // In-flight accounting: every operation that can touch PostgreSQL, Redis or a provider
 // is bracketed so shutdown can freeze intake and then wait for exactly that work.
+// Protected work (delivery handlers, failure markers, the expense request) gets the full
+// drain budget. Publishers only enqueue opaque ids and may hang on a dead Redis, so they get
+// a short grace instead: they must not hold a stop hostage, and PostgreSQL stays authoritative.
+const PUBLISHER_GRACE_MS = 5_000;
 let inflight = 0;
+let publishersActive = 0;
 let idleWaiters = [];
 const expenseAbort = new AbortController();
 function begin() { inflight += 1; }
@@ -60,6 +65,12 @@ const tracked = (operation) => async (...args) => {
   begin();
   try { return await operation(...args); } finally { end(); }
 };
+function untilPublishersIdle() {
+  return new Promise((resolve) => {
+    const poll = () => (publishersActive === 0 ? resolve() : setTimeout(poll, 25));
+    poll();
+  });
+}
 function untilIdle() {
   return inflight === 0 ? Promise.resolve() : new Promise((resolve) => { idleWaiters.push(resolve); });
 }
@@ -77,10 +88,11 @@ function shutdown(reason, exitCode) {
   halt(); // freeze intake on every consumer together, synchronously
   shutdownPromise = (async () => {
     console.log('[erp-worker] DRAINING');
-    const budget = ready && inflight > 0 ? DRAIN_BUDGET_MS : CLEANUP_BUDGET_MS;
+    const budget = ready && inflight > 0 ? DRAIN_BUDGET_MS : CLEANUP_BUDGET_MS; // protected work only
     const deadline = Date.now() + budget;
     let code = exitCode;
     // 1. Drain: wait for publishers, delivery handlers, repair and failure markers.
+    await bounded(untilPublishersIdle(), Math.min(PUBLISHER_GRACE_MS, deadline - Date.now()));
     if (await bounded(untilIdle(), deadline - Date.now()) === 'TIMEOUT') {
       console.error('[erp-worker] DRAIN_TIMEOUT');
       expenseAbort.abort();
@@ -576,7 +588,7 @@ let consecutiveReconcileFailures = 0;
 async function publishPending() {
   if (publishing || stopping) return false;
   publishing = true;
-  begin();
+  publishersActive += 1;
   let reconcilerHealthy = true;
   let schemaGone = false;
   let beat = false;
@@ -601,7 +613,7 @@ async function publishPending() {
   } finally {
     beat = await heartbeat(reconcilerHealthy);
     publishing = false;
-    end();
+    publishersActive -= 1;
   }
   if (reconcilerHealthy && beat) lastHealthyAt = Date.now();
   if (reconcilerHealthy) consecutiveReconcileFailures = 0;

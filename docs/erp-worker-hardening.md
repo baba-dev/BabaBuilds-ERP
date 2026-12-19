@@ -22,3 +22,17 @@ The installer refuses a drop-in that does not match its pinned SHA-256, reloads 
 effective values with `systemctl show`, and restores the previous state if they differ. Change the drop-in
 only together with the pin in the installer. A forced kill (SIGKILL after timeout) or `DRAIN_TIMEOUT` means
 an unresolved claim may exist and must block any automatic handoff.
+
+## Release gate: the packaged worker must run
+
+Both ARM64 build paths (PR `arm64-release`, trusted-main `arm64-build`) run `scripts/ci/worker-artifact-smoke.mjs`
+on the exact verified archive after packaging and before upload: clean extraction outside the checkout, no
+`NODE_PATH`/`NODE_OPTIONS`, no ancestor `node_modules`, `--check` writes nothing, a live boot against disposable
+PostgreSQL 17 and jobs Redis (two advancing healthy pulses bound to the SHA and invocation, one in-app event
+exactly once, notification/report consumers start, CPU and output bounded, SIGTERM exits cleanly and the pulse
+expires), plus negative runs on disposable copies (driver removed, transitive module removed, corrupt entry,
+denied credentials, Redis killed under a healthy worker). Evidence (`worker-smoke.json`) records the archive
+SHA-256 and git SHA; the transfer and promote jobs recheck it against the downloaded archive before any VPS copy.
+The Redis 7 run is mandatory. A Redis 8 run (production's version) is recorded but advisory; its result is the
+documented version-gap evidence. Not covered: interrupting PostgreSQL mid-run and an injected 100,000-error flood
+against the packaged process (the flood limits are unit-tested in `tests/jobs/worker-diagnostics.test.ts`).

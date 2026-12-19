@@ -156,6 +156,8 @@ jobs:
           bash -n scripts/operations/erp-redis-phase4-provision.sh scripts/operations/erp-redis-phase4-preflight.sh
           bash -n scripts/operations/erp-phase4-audit.sh scripts/operations/erp-phase4-rehearse.sh
           node --check ops/erp-worker/worker.mjs
+          node --check ops/erp-worker/diagnostics.mjs
+          node --check scripts/ci/worker-artifact-smoke.mjs
           python3 -m unittest discover -s tests/ops -p 'test_*.py' -v
 
   build:
@@ -268,6 +270,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 15
+      redis_jobs:
+        image: redis:7
+        ports:
+          - 6387:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/bababuilds_erp_ci
       NEXTAUTH_URL: http://127.0.0.1:3000
@@ -294,6 +305,41 @@ jobs:
             --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
             --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
             --sha "${{ github.sha }}"
+      # The exact verified archive is extracted OUTSIDE the checkout with a scrubbed environment and
+      # executed against disposable PostgreSQL 17 + jobs Redis (loopback 6387). A healthy web build that
+      # is missing only the worker driver fails here. No production endpoint, env file, email, push,
+      # render or cron is reachable. Evidence is bound to the archive digest and git SHA.
+      - name: Execute packaged worker from the verified archive (Redis 7)
+        run: |
+          python3 ops/erp-release/package.py verify \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --sha "${{ github.sha }}"
+          node scripts/ci/worker-artifact-smoke.mjs run \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --sha "${{ github.sha }}" \
+            --out "$RUNNER_TEMP/erp-release/worker-smoke.json"
+          node scripts/ci/worker-artifact-smoke.mjs verify-evidence \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --evidence "$RUNNER_TEMP/erp-release/worker-smoke.json" \
+            --sha "${{ github.sha }}"
+      # Production runs Redis 8. This lane records any version gap; it is advisory because the
+      # Redis 7 execution above is the mandatory gate and an image pull must not block a release.
+      - name: Execute packaged worker against Redis 8 (version-gap lane)
+        continue-on-error: true
+        run: |
+          docker rm -f erp-jobs-redis8 >/dev/null 2>&1 || true
+          for i in $(seq 1 20); do ss -ltn | grep -q ':6387 ' || break; sleep 1; done
+          docker run -d --name erp-jobs-redis8 -p 127.0.0.1:6387:6379 redis:8 redis-server --save "" --appendonly no
+          for i in $(seq 1 30); do docker exec erp-jobs-redis8 redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 1; done
+          node scripts/ci/worker-artifact-smoke.mjs run \
+            --archive "$RUNNER_TEMP/erp-release/erp-release.tar.gz" \
+            --manifest "$RUNNER_TEMP/erp-release/manifest.json" \
+            --sha "${{ github.sha }}" \
+            --out "$RUNNER_TEMP/worker-smoke-redis8.json"
+          docker rm -f erp-jobs-redis8 >/dev/null 2>&1 || true
 
       # Exercise production artifact transport without VPS credentials.
       - name: Upload immutable ARM64 candidate
@@ -337,13 +383,31 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          test "$(find erp-release -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = "$(printf '%s\n' erp-release.tar.gz manifest.json)"
+          test "$(find erp-release -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = "$(printf '%s\n' erp-release.tar.gz manifest.json worker-smoke.json)"
           test -f erp-release/erp-release.tar.gz && test ! -L erp-release/erp-release.tar.gz
           test -f erp-release/manifest.json && test ! -L erp-release/manifest.json
+          test -f erp-release/worker-smoke.json && test ! -L erp-release/worker-smoke.json
           python3 ops/erp-release/package.py verify \
             --archive erp-release/erp-release.tar.gz \
             --manifest erp-release/manifest.json \
             --sha "$EXPECTED_SHA"
+      - name: Require worker evidence for exactly this archive and SHA
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/ci/worker-artifact-smoke.mjs verify-evidence \
+            --archive erp-release/erp-release.tar.gz \
+            --manifest erp-release/manifest.json \
+            --evidence erp-release/worker-smoke.json \
+            --sha "$EXPECTED_SHA"
+          wrong_sha=$(printf '1%.0s' {1..40})
+          if node scripts/ci/worker-artifact-smoke.mjs verify-evidence \
+            --archive erp-release/erp-release.tar.gz \
+            --manifest erp-release/manifest.json \
+            --evidence erp-release/worker-smoke.json --sha "$wrong_sha"; then
+            echo 'Unexpected acceptance of worker evidence for another SHA'; exit 1
+          fi
       - name: Reject a mismatched release SHA and corrupted archive
         env:
           EXPECTED_SHA: ${{ github.sha }}
