@@ -83,6 +83,67 @@ def verify(archive, manifest, *, expected_sha=None):
         validate_members(bundle.getmembers())
     return meta
 
+# ioredis is only an *optional peer* of bullmq, and the Next standalone trace
+# omits it, so it must be an explicit root rather than found by traversal.
+WORKER_ROOTS = ("bullmq", "ioredis", "pg", "nodemailer", "web-push")
+WORKER_MODULES = ("erp-worker.mjs", "notification-delivery.mjs", "report-delivery.mjs")
+
+_PROBE = r"""
+const { createRequire } = require('node:module');
+const fs = require('node:fs');
+const path = require('node:path');
+const release = fs.realpathSync(process.argv[1]);
+const inside = (p) => { const r = fs.realpathSync(p); return r === release || r.startsWith(release + path.sep); };
+const out = {};
+const fromWorker = createRequire(path.join(release, 'erp-worker.mjs'));
+const bullEntry = fromWorker.resolve('bullmq');
+const fromBull = createRequire(bullEntry);
+for (const [label, req] of [['worker', fromWorker], ['bullmq', fromBull]]) {
+  const resolved = req.resolve('ioredis');
+  if (!inside(resolved)) throw new Error('ioredis resolves outside release via ' + label);
+  const mod = req('ioredis');
+  if (typeof (mod.default || mod) !== 'function') throw new Error('ioredis did not load via ' + label);
+}
+for (const name of process.argv.slice(2)) {
+  const resolved = fromWorker.resolve(name);
+  if (!inside(resolved)) throw new Error(name + ' resolves outside release');
+  fromWorker(name);
+  out[name] = fromWorker(name + '/package.json').version;
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def verify_worker_runtime(release, root=None):
+    """Load the worker's drivers from the *extracted* tree, with no ambient resolution help.
+
+    Resolution alone is not enough: modules are actually required, from both the
+    worker entry and the BullMQ entry, and every real path must stay in the release.
+    """
+    release = Path(release)
+    for module in WORKER_MODULES:
+        if not (release / module).is_file():
+            raise RuntimeError("Worker module missing from release: " + module)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("NODE_PATH", "NODE_OPTIONS") and not k.startswith("npm_")}
+    try:
+        done = subprocess.run(["node", "-e", _PROBE, str(release), *WORKER_ROOTS],
+                              cwd=release, env=env, check=True, capture_output=True,
+                              text=True, timeout=30)
+    except subprocess.CalledProcessError as error:
+        lines = (error.stderr or "").strip().splitlines()
+        raise RuntimeError("Worker runtime failed to load from release: "
+                           + (lines[-1] if lines else "unknown error")) from None
+    versions = json.loads(done.stdout)
+    if root is not None:
+        lock = json.loads((Path(root) / "package-lock.json").read_text())["packages"]
+        for name, version in versions.items():
+            locked = lock.get("node_modules/" + name, {}).get("version")
+            if locked and locked != version:
+                raise RuntimeError("Worker dependency version differs from lockfile: " + name)
+    return versions
+
+
 def package_worker_runtime(root, release):
     """Stage the standalone worker and its **reachable production packages** only.
 
@@ -133,8 +194,9 @@ def package_worker_runtime(root, release):
             except RuntimeError:
                 pass
 
-    for name in ("bullmq", "pg", "nodemailer", "web-push"):
+    for name in WORKER_ROOTS:
         stage_package(name, root)
+    verify_worker_runtime(release, root)
 
 
 def stage(sha, destination, root):
