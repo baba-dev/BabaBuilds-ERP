@@ -86,7 +86,7 @@ def verify(archive, manifest, *, expected_sha=None):
 # ioredis is only an *optional peer* of bullmq, and the Next standalone trace
 # omits it, so it must be an explicit root rather than found by traversal.
 WORKER_ROOTS = ("bullmq", "ioredis", "pg", "nodemailer", "web-push")
-WORKER_MODULES = ("erp-worker.mjs", "notification-delivery.mjs", "report-delivery.mjs")
+WORKER_MODULES = ("erp-worker.mjs", "notification-delivery.mjs", "report-delivery.mjs", "diagnostics.mjs")
 
 _PROBE = r"""
 const { createRequire } = require('node:module');
@@ -162,7 +162,11 @@ def package_worker_runtime(root, release):
     if not report_source.is_file():
         raise RuntimeError("Phase 5 scheduled report worker source missing")
     shutil.copy2(report_source, release / "report-delivery.mjs")
-    for worker_source in ("erp-worker.mjs", "notification-delivery.mjs", "report-delivery.mjs"):
+    helper_source = root / "ops" / "erp-worker" / "diagnostics.mjs"
+    if not helper_source.is_file():
+        raise RuntimeError("ERP worker diagnostics helper missing")
+    shutil.copy2(helper_source, release / "diagnostics.mjs")
+    for worker_source in WORKER_MODULES:
         subprocess.run(["node", "--check", str(release / worker_source)],
                        check=True, capture_output=True, timeout=15)
 

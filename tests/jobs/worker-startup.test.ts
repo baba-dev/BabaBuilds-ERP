@@ -53,6 +53,6 @@ describe('worker startup fails closed before any resource exists', () => {
     expect(source).not.toMatch(/^import .* from '\.\/(notification|report)-delivery\.mjs';/m);
     // Timers are armed only after READY.
     expect(source.indexOf("console.log('[erp-worker] READY')"))
-      .toBeLessThan(source.indexOf('setInterval(() => { void publishPending()'));
+      .toBeLessThan(source.indexOf('setInterval(() => { checkProgress()'));
   });
 });

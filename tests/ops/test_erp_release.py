@@ -146,7 +146,7 @@ def build_checkout(root, *, with_ioredis=True):
     """A tiny checkout: bullmq lists ioredis only as an optional peer, the app installs it."""
     root.mkdir(parents=True)
     (root / "ops" / "erp-worker").mkdir(parents=True)
-    for name in ("worker", "notification-delivery", "report-delivery"):
+    for name in ("worker", "notification-delivery", "report-delivery", "diagnostics"):
         (root / "ops" / "erp-worker" / (name + ".mjs")).write_text("export {};\n")
     write_pkg(root, "bullmq")
     bull = root / "node_modules" / "bullmq" / "package.json"

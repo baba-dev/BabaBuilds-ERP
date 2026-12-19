@@ -3,7 +3,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { prisma } from '@/lib/prisma';
 import { recordDeadlineInAppJob } from '@/lib/jobs/outbox';
 import Redis from 'ioredis';
-import { PERMANENT, goodEnv, run } from '../helpers/worker-process';
+import { PERMANENT, WORKER, goodEnv, run } from '../helpers/worker-process';
+import { markersAgree, parseDeployMarker } from '@/lib/jobs/heartbeat';
 
 const live = process.env.CI_REDIS_JOBS_TESTS === '1';
 const suite = live ? describe : describe.skip;
@@ -151,4 +152,38 @@ suite('Phase 4 worker startup against real Redis and PostgreSQL', () => {
     expect(result.code).toBe(PERMANENT);
     expect(result.output).toContain('POSTGRES_SCHEMA_MISSING');
   });
+
+  it('writes the pulse and its companion marker for one cycle, bound to sha and invocation, and never renews after death', async () => {
+    const sha = 'b'.repeat(40);
+    const child = spawn(process.execPath, [WORKER], {
+      env: { PATH: process.env.PATH ?? '', ...goodEnv, ERP_RELEASE_SHA: sha, INVOCATION_ID: 'test-invocation-1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    child.stdout?.on('data', c => { output += String(c); });
+    child.stderr?.on('data', c => { output += String(c); });
+    try {
+      const expiry = Date.now() + 15_000;
+      while (!output.includes('READY') && Date.now() < expiry) await new Promise(r => setTimeout(r, 100));
+      expect(output).toContain('READY');
+      if (redis.status === 'wait') await redis.connect();
+      const pulse = await redis.get('erp:ci:v1:jobs:worker:heartbeat');
+      const marker = await redis.get('erp:ci:v1:jobs:worker:deploy-marker');
+      expect(pulse).toMatch(/^ok:[0-9]{13}$/);
+      expect(parseDeployMarker(marker)).toMatchObject({ sha, invocation: 'test-invocation-1', status: 'ok' });
+      expect(markersAgree(pulse, marker)).toBe(true);
+      for (const key of ['heartbeat', 'deploy-marker']) {
+        const ttl = await redis.pttl('erp:ci:v1:jobs:worker:' + key);
+        expect(ttl).toBeGreaterThan(0);
+        expect(ttl).toBeLessThanOrEqual(35_000);
+      }
+      const ttlBefore = await redis.pttl('erp:ci:v1:jobs:worker:heartbeat');
+      child.kill('SIGKILL');
+      await new Promise(r => setTimeout(r, 2500));
+      expect(await redis.get('erp:ci:v1:jobs:worker:heartbeat')).toBe(pulse); // not renewed by anything
+      expect(await redis.pttl('erp:ci:v1:jobs:worker:heartbeat')).toBeLessThan(ttlBefore);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  }, 30000);
 });

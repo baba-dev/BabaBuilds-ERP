@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import process from 'node:process';
+import { createBurstDetector, createErrorLog } from './diagnostics.mjs';
 
 const CHECK_ONLY = process.argv.includes('--check');
 const KIND = 'inapp_task_deadline_v1';
@@ -73,6 +74,32 @@ process.on('SIGINT', () => void shutdown('SIGINT', 0));
 process.on('unhandledRejection', () => void fatal(new StartupError('UNHANDLED_REJECTION')));
 process.on('uncaughtException', () => void fatal(new StartupError('UNCAUGHT_EXCEPTION')));
 
+// ---- bounded diagnostics: a finite code set, rate limits and a reserved terminal record ----
+const LOG_CODES = new Set([
+  'REDIS_QUEUE_ERROR', 'WORKER_CONNECTION_ERROR', 'REPORT_QUEUE_ERROR', 'REPORT_WORKER_ERROR',
+  'NOTIFICATION_QUEUE_ERROR', 'NOTIFICATION_WORKER_ERROR', 'REDIS_PROBE_ERROR', 'REDIS_AUTH_FAILED',
+  'REDIS_ACL_DENIED', 'POSTGRES_IDLE_ERROR', 'FAILED_MARKER_ERROR', 'EXPENSE_CRON_FAILED',
+  'HEARTBEAT_WRITE_FAILED', 'RECONCILE_FAILED',
+]);
+const logError = createErrorLog({ codes: LOG_CODES, write: (line) => console.error(line) });
+
+// Runtime trip: stop every fetch and every publish synchronously, then terminate.
+const BURST_LIMIT = 10; // equivalent worker errors inside one second
+const RECONCILE_FAILURE_LIMIT = 3;
+const burst = createBurstDetector({ limit: BURST_LIMIT, windowMs: 1000 });
+const consumers = [];
+function halt() {
+  stopping = true; // publishers and the scheduler check this before any new work
+  for (const consumer of consumers) void consumer.pause(true).catch(() => undefined);
+}
+function trip(code, permanent = false) {
+  halt();
+  return fatal(new StartupError(code, permanent));
+}
+function noteWorkerError() {
+  if (burst()) void trip('ERROR_BURST');
+}
+
 // During startup an unreachable Redis can emit one error per reconnect: log each code once.
 const startupLogged = new Set();
 let lastRedisClass = null;
@@ -85,16 +112,16 @@ function classifyRedis(error) {
 function redisError(code) {
   return (error) => {
     const known = classifyRedis(error);
-    if (known && !ready) {
-      // Credentials and ACLs cannot heal by waiting: stop the whole startup now.
+    if (known) {
+      // Credentials and ACLs cannot heal by waiting: stop the whole process now.
       lastRedisClass = known;
-      void fatal(new StartupError(known, true));
+      void trip(known, true);
       return;
     }
-    if (ready || !startupLogged.has(code)) {
-      startupLogged.add(code);
-      console.error('[erp-worker] ' + code);
-    }
+    noteWorkerError();
+    if (!ready && startupLogged.has(code)) return;
+    startupLogged.add(code);
+    logError(code);
   };
 }
 
@@ -176,7 +203,7 @@ function openPool() {
     idleTimeoutMillis: 15000,
     application_name: 'bababuilds-erp-worker',
   });
-  pool.on('error', () => console.error('[erp-worker] POSTGRES_IDLE_ERROR'));
+  pool.on('error', () => logError('POSTGRES_IDLE_ERROR'));
   onCleanup('postgres', () => pool.end());
 }
 
@@ -236,6 +263,7 @@ function buildWorker(name, processor, options, errorCode) {
   const created = new Worker(name, processor, { connection, prefix, autorun: false, ...options });
   created.on('error', redisError(errorCode));
   onCleanup('worker:' + name, () => created.close());
+  consumers.push(created);
   return created;
 }
 
@@ -300,7 +328,7 @@ function buildConsumers() {
     void pool.query(
       'UPDATE "ErpJobOutbox" SET "status"=$2, "lastError"=$3, "updatedAt"=NOW() WHERE "id"=$1 AND "status"=$4',
       [job.data.outboxId, 'FAILED', 'RETRIES_EXHAUSTED', 'PENDING'],
-    ).catch(() => console.error('[erp-worker] FAILED_MARKER_ERROR'));
+    ).catch(() => logError('FAILED_MARKER_ERROR'));
   });
 }
 
@@ -451,32 +479,58 @@ async function runExpenseCron() {
     console.log('[erp-worker] EXPENSE_CRON_OK');
   } catch {
     expenseCronNextAt = Date.now() + EXPENSE_CRON_RETRY_MS;
-    console.error('[erp-worker] EXPENSE_CRON_FAILED');
+    logError('EXPENSE_CRON_FAILED');
   } finally {
     expenseCronRunning = false;
   }
 }
 
-// Publish one short-lived operational marker only after a reconciler pass.
-// 'degraded' means the worker process is alive but reconciliation failed;
-// missing/expired means no recent successful heartbeat. Contains no PII.
+// Non-secret identity of this run, so a stale marker, PID reuse or an old journal
+// line can never satisfy a deployment check for a different invocation.
+const releaseSha = /^[a-f0-9]{40}$/.test(process.env.ERP_RELEASE_SHA || '') ? process.env.ERP_RELEASE_SHA : 'unknown';
+const invocationId = (process.env.INVOCATION_ID || randomUUID()).replace(/[^a-zA-Z0-9-]/g, '').slice(0, 64);
+const deployMarkerKey = () => prefix + ':worker:deploy-marker';
+let cycle = 0;
+let loopsRunning = 0;
+let loopsExpected = 0;
+
+// Publish the expiring pulse ONLY from a reconciler pass; no independent timer renews it.
+// Healthy requires every run loop alive and this pass to have succeeded. The public
+// pulse format is unchanged; a companion marker in the same ACL namespace carries the
+// release SHA, invocation and cycle, written in the same MULTI so both refer to one cycle.
 async function heartbeat(reconcilerHealthy) {
   if (stopping) return false;
+  const healthy = reconcilerHealthy && loopsRunning === loopsExpected && loopsExpected > 0;
   try {
     const client = await queue.getBackend().client;
-    await client.set(heartbeatKey, (reconcilerHealthy ? 'ok:' : 'degraded:') + Date.now(), { PX: HEARTBEAT_TTL_MS });
-    return true;
+    const now = Date.now();
+    cycle += 1;
+    const status = healthy ? 'ok' : 'degraded';
+    const results = await client.multi()
+      .set(heartbeatKey, status + ':' + now, 'PX', HEARTBEAT_TTL_MS)
+      .set(deployMarkerKey(), ['v1', releaseSha, invocationId, cycle, status, now].join(':'), 'PX', HEARTBEAT_TTL_MS)
+      .exec();
+    if (!results || results.some(([error]) => error)) throw new Error('HEARTBEAT_REJECTED');
+    return healthy;
   } catch {
-    console.error('[erp-worker] HEARTBEAT_WRITE_FAILED');
+    logError('HEARTBEAT_WRITE_FAILED');
     return false;
   }
 }
 
-// Resolves true only when this pass reconciled AND the heartbeat was written.
+const STALL_LIMIT_MS = 60_000; // no healthy cycle for this long: stop and let systemd decide
+let lastHealthyAt = Date.now();
+function checkProgress() {
+  if (!stopping && Date.now() - lastHealthyAt > STALL_LIMIT_MS) void trip('PROGRESS_STALLED');
+}
+
+let consecutiveReconcileFailures = 0;
+// Resolves true only when this pass reconciled AND a healthy heartbeat was written.
 async function publishPending() {
   if (publishing || stopping) return false;
   publishing = true;
   let reconcilerHealthy = true;
+  let schemaGone = false;
   let beat = false;
   try {
     const rows = await pool.query(
@@ -491,21 +545,29 @@ async function publishPending() {
       // enqueue safely; outbox DONE is the authoritative idempotency gate.
       await queue.add(KIND, { outboxId: row.id }, { jobId: row.id });
     }
-  } catch {
+  } catch (error) {
     reconcilerHealthy = false;
-    console.error('[erp-worker] RECONCILE_FAILED');
+    // undefined_table / undefined_column: a schema defect will not heal by retrying.
+    schemaGone = error?.code === '42P01' || error?.code === '42703';
+    logError('RECONCILE_FAILED');
   } finally {
     beat = await heartbeat(reconcilerHealthy);
     publishing = false;
   }
+  if (reconcilerHealthy && beat) lastHealthyAt = Date.now();
+  if (reconcilerHealthy) consecutiveReconcileFailures = 0;
+  else if (schemaGone) void trip('POSTGRES_SCHEMA_MISSING', true);
+  else if (++consecutiveReconcileFailures >= RECONCILE_FAILURE_LIMIT) void trip('RECONCILE_FAILING');
   return reconcilerHealthy && beat;
 }
 
 // Start each run loop once; an unexpected end of a long-lived loop is unhealthy.
 function superviseLoop(label, consumer) {
+  loopsExpected += 1;
+  loopsRunning += 1;
   consumer.run().then(
-    () => { if (!stopping) void fatal(new StartupError('WORKER_LOOP_ENDED_' + label)); },
-    () => { if (!stopping) void fatal(new StartupError('WORKER_LOOP_FAILED_' + label)); },
+    () => { loopsRunning -= 1; if (!stopping) void trip('WORKER_LOOP_ENDED_' + label); },
+    () => { loopsRunning -= 1; if (!stopping) void trip('WORKER_LOOP_FAILED_' + label); },
   );
 }
 
@@ -550,7 +612,8 @@ async function bootstrap() {
   ready = true;
   console.log('[erp-worker] READY');
   expenseCronNextAt = Date.now() + EXPENSE_CRON_FIRST_MS;
-  const tick = setInterval(() => { void publishPending(); void runExpenseCron(); }, POLL_MS);
+  lastHealthyAt = Date.now();
+  const tick = setInterval(() => { checkProgress(); void publishPending(); void runExpenseCron(); }, POLL_MS);
   tick.unref();
   onCleanup('scheduler', () => clearInterval(tick));
 }
