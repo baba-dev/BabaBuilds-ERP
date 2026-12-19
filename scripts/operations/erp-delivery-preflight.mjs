@@ -123,9 +123,11 @@ async function main() {
   try {
     await client.connect();
     await client.query('BEGIN READ ONLY');
-    const [ledger, due, claims, outbox] = await Promise.all([
-      client.query(QUERIES.ledger), client.query(QUERIES.due),
-      client.query(QUERIES.claims), client.query(QUERIES.outbox)]);
+    // One client runs one query at a time.
+    const ledger = await client.query(QUERIES.ledger);
+    const due = await client.query(QUERIES.due);
+    const claims = await client.query(QUERIES.claims);
+    const outbox = await client.query(QUERIES.outbox);
     await client.query('ROLLBACK');
     const queues = process.argv.includes('--redis') ? await readQueues() : null;
     const report = summarize({ ledger: ledger.rows, due: due.rows, claims: claims.rows,

@@ -156,8 +156,8 @@ suite('Phase 5 delivery recovery on real PostgreSQL with provider doubles', () =
     const client = await pool.connect();
     try {
       await client.query('BEGIN READ ONLY');
-      const results = await Promise.all(Object.values(QUERIES as Record<string, string>)
-        .map((sql) => client.query(sql)));
+      const results = [];
+      for (const sql of Object.values(QUERIES as Record<string, string>)) results.push(await client.query(sql));
       await client.query('ROLLBACK');
       const [ledger, due, claims, outbox] = results.map((r) => r.rows);
       const report = summarize({ ledger, due, claims, outbox: outbox[0] });
