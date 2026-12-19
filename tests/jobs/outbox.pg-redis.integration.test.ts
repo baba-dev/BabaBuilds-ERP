@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { prisma } from '@/lib/prisma';
 import { recordDeadlineInAppJob } from '@/lib/jobs/outbox';
 import Redis from 'ioredis';
+import pg from 'pg';
 import { PERMANENT, WORKER, goodEnv, run } from '../helpers/worker-process';
 import { markersAgree, parseDeployMarker } from '@/lib/jobs/heartbeat';
 
@@ -186,4 +187,81 @@ suite('Phase 4 worker startup against real Redis and PostgreSQL', () => {
       child.kill('SIGKILL');
     }
   }, 30000);
+
+  describe('bounded shutdown', () => {
+    async function seedBlockedJob() {
+      const random = Math.random().toString(36).slice(2);
+      const user = await prisma.user.create({ data: { email: 'ci-drain-' + random + '@example.invalid', notifyInApp: true } });
+      const ws = await prisma.workspace.create({
+        data: { name: 'ERP Drain CI ' + random, users: { create: { userId: user.id, role: 'OWNER' } } },
+      });
+      const dueDate = new Date(Date.now() + 2 * 86400_000);
+      const task = await prisma.task.create({ data: { title: 'Drain', workspaceId: ws.id, dueDate, status: 'PENDING' } });
+      await recordDeadlineInAppJob({ workspaceId: ws.id, taskId: task.id, dueDate });
+      const row = await prisma.erpJobOutbox.findFirstOrThrow({ where: { workspaceId: ws.id } });
+      // Hold the outbox row lock so the delivery handler is genuinely in flight.
+      const locker = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      await locker.connect();
+      await locker.query('BEGIN');
+      await locker.query('SELECT "id" FROM "ErpJobOutbox" WHERE "id"=$1 FOR UPDATE', [row.id]);
+      return { row, locker, ws, user };
+    }
+    async function start(env: Record<string, string>) {
+      const child = spawn(process.execPath, [WORKER], {
+        env: { PATH: process.env.PATH ?? '', ...goodEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let output = '';
+      child.stdout?.on('data', c => { output += String(c); });
+      child.stderr?.on('data', c => { output += String(c); });
+      const exited = new Promise<number | null>(resolve => child.on('close', code => resolve(code)));
+      const expiry = Date.now() + 15_000;
+      while (!output.includes('READY') && Date.now() < expiry) await new Promise(r => setTimeout(r, 100));
+      expect(output).toContain('READY');
+      return { child, exited, out: () => output };
+    }
+    async function cleanup(seed: Awaited<ReturnType<typeof seedBlockedJob>>) {
+      await seed.locker.query('ROLLBACK').catch(() => undefined);
+      await seed.locker.end().catch(() => undefined);
+      await prisma.workspace.delete({ where: { id: seed.ws.id } }).catch(() => null);
+      await prisma.user.delete({ where: { id: seed.user.id } }).catch(() => null);
+    }
+
+    it('an idle worker stops within five seconds, and repeated signals have no extra effect', async () => {
+      const w = await start({});
+      const started = Date.now();
+      w.child.kill('SIGTERM'); w.child.kill('SIGTERM'); w.child.kill('SIGINT');
+      expect(await w.exited).toBe(0);
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(w.out().match(/DRAINING/g)).toHaveLength(1);
+    }, 30000);
+
+    it('an in-flight delivery completes inside the drain budget and the stop is clean', async () => {
+      const seed = await seedBlockedJob();
+      try {
+        const w = await start({});
+        await new Promise(r => setTimeout(r, 1500)); // handler is now blocked on the row lock
+        w.child.kill('SIGTERM');
+        await new Promise(r => setTimeout(r, 800));
+        expect(w.child.exitCode).toBeNull(); // still draining, not killed
+        await seed.locker.query('ROLLBACK');
+        expect(await w.exited).toBe(0);
+        expect((await prisma.erpJobOutbox.findUnique({ where: { id: seed.row.id } }))?.status).toBe('DONE');
+      } finally { await cleanup(seed); }
+    }, 40000);
+
+    it('a hung handler hits the drain deadline: nonzero exit, terminal reason, row left for recovery', async () => {
+      const seed = await seedBlockedJob();
+      try {
+        const w = await start({ ERP_WORKER_DRAIN_MS: '1500' });
+        await new Promise(r => setTimeout(r, 1500));
+        const started = Date.now();
+        w.child.kill('SIGTERM');
+        const code = await w.exited;
+        expect(code).toBe(1);
+        expect(w.out()).toContain('DRAIN_TIMEOUT');
+        expect(Date.now() - started).toBeLessThan(8000);
+        expect((await prisma.erpJobOutbox.findUnique({ where: { id: seed.row.id } }))?.status).toBe('PENDING');
+      } finally { await cleanup(seed); }
+    }, 40000);
+  });
 });

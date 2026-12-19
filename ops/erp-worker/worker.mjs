@@ -22,6 +22,11 @@ const POLL_MS = 10_000;
 const HEARTBEAT_TTL_MS = 35_000;
 const START_BUDGET_MS = 20_000;
 const CLEANUP_BUDGET_MS = 10_000;
+// Normal drain budget: expense request (120s) is the longest in-flight operation. The
+// unit's TimeoutStopSec (150s) leaves systemd a margin. Overridable inside safe bounds.
+const DRAIN_BUDGET_MS = Math.min(135_000, Math.max(1_000,
+  Number.parseInt(process.env.ERP_WORKER_DRAIN_MS || '', 10) || 135_000));
+const FORCE_GRACE_MS = 2_000;
 // Permanent configuration/driver defects exit 78 so a unit can refuse to restart them.
 const EXIT_FAILED = 1;
 const EXIT_PERMANENT = 78;
@@ -41,21 +46,59 @@ let ready = false;
 const cleanups = [];
 const onCleanup = (name, fn) => { cleanups.push({ name, fn }); };
 
+// In-flight accounting: every operation that can touch PostgreSQL, Redis or a provider
+// is bracketed so shutdown can freeze intake and then wait for exactly that work.
+let inflight = 0;
+let idleWaiters = [];
+const expenseAbort = new AbortController();
+function begin() { inflight += 1; }
+function end() {
+  inflight -= 1;
+  if (inflight === 0) { const waiters = idleWaiters; idleWaiters = []; waiters.forEach((resolve) => resolve()); }
+}
+const tracked = (operation) => async (...args) => {
+  begin();
+  try { return await operation(...args); } finally { end(); }
+};
+function untilIdle() {
+  return inflight === 0 ? Promise.resolve() : new Promise((resolve) => { idleWaiters.push(resolve); });
+}
+// Rejects after `ms`; the timer is always cleared so nothing lingers.
+function bounded(promise, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve('TIMEOUT'), Math.max(0, ms)); });
+  return Promise.race([promise.then(() => 'DONE', () => 'DONE'), timeout]).finally(() => clearTimeout(timer));
+}
+
+// One idempotent shutdown shared by signals, startup failure, rejections and trips.
 function shutdown(reason, exitCode) {
   if (shutdownPromise) return shutdownPromise;
   stopping = true;
+  halt(); // freeze intake on every consumer together, synchronously
   shutdownPromise = (async () => {
     console.log('[erp-worker] DRAINING');
-    let timer;
-    const deadline = new Promise((resolve) => { timer = setTimeout(resolve, CLEANUP_BUDGET_MS); });
+    const budget = ready && inflight > 0 ? DRAIN_BUDGET_MS : CLEANUP_BUDGET_MS;
+    const deadline = Date.now() + budget;
+    let code = exitCode;
+    // 1. Drain: wait for publishers, delivery handlers, repair and failure markers.
+    if (await bounded(untilIdle(), deadline - Date.now()) === 'TIMEOUT') {
+      console.error('[erp-worker] DRAIN_TIMEOUT');
+      expenseAbort.abort();
+      code = code || EXIT_FAILED; // a forced stop is never a clean exit
+      for (const consumer of consumers) void consumer.close(true).catch(() => undefined);
+    }
+    // 2. Close handles in reverse order, sharing whatever time remains.
     const closing = (async () => {
       for (const item of cleanups.splice(0).reverse()) {
         await Promise.resolve().then(item.fn).catch(() => undefined);
       }
     })();
-    await Promise.race([closing, deadline]);
-    clearTimeout(timer);
-    process.exit(exitCode);
+    const left = deadline - Date.now();
+    if (await bounded(closing, code !== exitCode ? FORCE_GRACE_MS : Math.max(left, FORCE_GRACE_MS)) === 'TIMEOUT') {
+      console.error('[erp-worker] CLOSE_TIMEOUT');
+      code = code || EXIT_FAILED;
+    }
+    process.exit(code);
   })();
   return shutdownPromise;
 }
@@ -260,7 +303,7 @@ function buildQueue(name, defaultJobOptions, errorCode) {
   return created;
 }
 function buildWorker(name, processor, options, errorCode) {
-  const created = new Worker(name, processor, { connection, prefix, autorun: false, ...options });
+  const created = new Worker(name, tracked(processor), { connection, prefix, autorun: false, ...options });
   created.on('error', redisError(errorCode));
   onCleanup('worker:' + name, () => created.close());
   consumers.push(created);
@@ -325,10 +368,11 @@ function buildConsumers() {
   worker.on('failed', (job) => {
     if (!job || !job.data?.outboxId) return;
     if (job.attemptsMade < (job.opts.attempts ?? 5)) return;
+    begin();
     void pool.query(
       'UPDATE "ErpJobOutbox" SET "status"=$2, "lastError"=$3, "updatedAt"=NOW() WHERE "id"=$1 AND "status"=$4',
       [job.data.outboxId, 'FAILED', 'RETRIES_EXHAUSTED', 'PENDING'],
-    ).catch(() => logError('FAILED_MARKER_ERROR'));
+    ).catch(() => logError('FAILED_MARKER_ERROR')).finally(end);
   });
 }
 
@@ -468,10 +512,11 @@ let expenseCronRunning = false;
 async function runExpenseCron() {
   if (!expenseCronActive || expenseCronRunning || stopping || Date.now() < expenseCronNextAt) return;
   expenseCronRunning = true;
+  begin();
   try {
     const response = await fetch('http://127.0.0.1:' + expenseCronPort + '/api/cron/expense-automation', {
       headers: { authorization: 'Bearer ' + expenseCronSecret },
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.any([AbortSignal.timeout(120_000), expenseAbort.signal]),
     });
     await response.arrayBuffer().catch(() => undefined);
     if (!response.ok) throw new Error('HTTP_' + response.status);
@@ -482,6 +527,7 @@ async function runExpenseCron() {
     logError('EXPENSE_CRON_FAILED');
   } finally {
     expenseCronRunning = false;
+    end();
   }
 }
 
@@ -529,6 +575,7 @@ let consecutiveReconcileFailures = 0;
 async function publishPending() {
   if (publishing || stopping) return false;
   publishing = true;
+  begin();
   let reconcilerHealthy = true;
   let schemaGone = false;
   let beat = false;
@@ -553,6 +600,7 @@ async function publishPending() {
   } finally {
     beat = await heartbeat(reconcilerHealthy);
     publishing = false;
+    end();
   }
   if (reconcilerHealthy && beat) lastHealthyAt = Date.now();
   if (reconcilerHealthy) consecutiveReconcileFailures = 0;

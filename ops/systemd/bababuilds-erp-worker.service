@@ -5,7 +5,7 @@ Description=BabaBuilds ERP Redis/PgSQL Background Worker
 Wants=network-online.target
 After=network-online.target postgresql@17-main.service bababuilds-erp-redis-job.service
 Requires=postgresql@17-main.service bababuilds-erp-redis-job.service
-StartLimitIntervalSec=90
+StartLimitIntervalSec=180
 StartLimitBurst=3
 
 [Service]
@@ -17,9 +17,12 @@ Environment=NODE_ENV=production
 ExecStartPre=/usr/bin/test -s /opt/bababuilds-erp/releases/current/erp-worker.mjs
 ExecStart=/opt/bababuilds-erp/node26/bin/node --env-file=/var/www/bababuilds-erp/.env --env-file=/etc/bababuilds-erp/production-database.env /opt/bababuilds-erp/releases/current/erp-worker.mjs
 Restart=on-failure
-RestartSec=5s
+RestartSec=15s
+RestartPreventExitStatus=78
 KillSignal=SIGTERM
-TimeoutStopSec=60s
+TimeoutStopSec=150s
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=60
 LimitNOFILE=16384
 UMask=0077
 NoNewPrivileges=yes
