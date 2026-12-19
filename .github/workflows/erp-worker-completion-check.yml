@@ -1,0 +1,48 @@
+name: ERP worker completion check
+
+# Bounded, independent check. The web release workflow never waits for the downstream
+# worker handoff; this scheduled job marks the release INCOMPLETE if no handoff result was
+# ever recorded for the latest deployed main commit. It reads GitHub only: no VPS access.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  statuses: write
+
+jobs:
+  check:
+    name: Mark a release with no worker handoff result as incomplete
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const GRACE_MS = 45 * 60 * 1000;
+            const ref = await github.rest.git.getRef({ owner, repo, ref: "heads/main" });
+            const sha = ref.data.object.sha;
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              owner, repo, workflow_id: "deploy.yml", head_sha: sha, status: "completed", per_page: 50
+            });
+            const deploy = runs.find(r => r.conclusion === "success" && r.head_branch === "main" &&
+              r.head_repository.full_name === owner + "/" + repo);
+            if (!deploy) { core.info("No successful web release for latest main; nothing to check"); return; }
+            if (Date.now() - new Date(deploy.updated_at).getTime() < GRACE_MS) {
+              core.info("Inside the grace window; the follow-up may still be running"); return;
+            }
+            const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+              owner, repo, ref: sha, per_page: 100
+            });
+            const handoff = statuses.find(s => s.context === "ERP worker handoff");
+            if (handoff) { core.info("Handoff result recorded: " + handoff.state); return; }
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha, state: "failure", context: "ERP worker handoff",
+              description: "Incomplete: no worker handoff result recorded after the web release",
+              target_url: deploy.html_url,
+            });
+            core.setFailed("Worker handoff never reported for " + sha);

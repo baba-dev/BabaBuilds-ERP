@@ -14,6 +14,8 @@ import process from 'node:process';
 import { createBurstDetector, createErrorLog } from './diagnostics.mjs';
 
 const CHECK_ONLY = process.argv.includes('--check');
+// Read-only deployment probe: prints the expiring pulse and marker, writes nothing.
+const READ_HEARTBEAT = process.argv.includes('--heartbeat');
 const KIND = 'inapp_task_deadline_v1';
 const QUEUE_NAME = 'internal-inapp';
 const MAX_BATCH = 100;
@@ -306,6 +308,28 @@ async function probeRedis(budget) {
   }
 }
 
+// Read-only: the public pulse, the deploy marker and the real remaining TTL of each.
+async function readHeartbeat(budget) {
+  const probe = new Worker(enabledQueueNames()[0], null, { connection, prefix, autorun: false });
+  probe.on('error', redisError('REDIS_PROBE_ERROR'));
+  onCleanup('probe:heartbeat', () => probe.close(true));
+  try {
+    await budget(probe.waitUntilReady(), 'REDIS_NOT_READY');
+    const client = await budget(probe.getBackend().client, 'REDIS_NOT_READY');
+    const markerKey = deployMarkerKey();
+    const [pub, marker, pubTtl, markerTtl] = await budget(Promise.all([
+      client.get(heartbeatKey), client.get(markerKey), client.pttl(heartbeatKey), client.pttl(markerKey),
+    ]), 'REDIS_NOT_READY');
+    const safe = (value) => String(value ?? '').replace(/[^a-zA-Z0-9:._-]/g, '');
+    console.log('public=' + safe(pub));
+    console.log('marker=' + safe(marker));
+    console.log('publicTtlMs=' + Number(pubTtl));
+    console.log('markerTtlMs=' + Number(markerTtl));
+  } catch (error) {
+    redisFailure(error);
+  }
+}
+
 // Every consumer is built with autorun:false and its error handler attached
 // before anything can be fetched; each handle registers its own cleanup at once.
 function buildQueue(name, defaultJobOptions, errorCode) {
@@ -546,7 +570,11 @@ async function runExpenseCron() {
 
 // Non-secret identity of this run, so a stale marker, PID reuse or an old journal
 // line can never satisfy a deployment check for a different invocation.
-const releaseSha = /^[a-f0-9]{40}$/.test(process.env.ERP_RELEASE_SHA || '') ? process.env.ERP_RELEASE_SHA : 'unknown';
+// The release SHA comes from where this process was really loaded (Node resolves the
+// entry's symlinks), so a stale `current` symlink or an env override cannot lie about it.
+const entryRelease = /\/releases\/sha-([a-f0-9]{40})-\d{8}T\d{6}Z\/runtime\//.exec(import.meta.url);
+const releaseSha = entryRelease ? entryRelease[1]
+  : /^[a-f0-9]{40}$/.test(process.env.ERP_RELEASE_SHA || '') ? process.env.ERP_RELEASE_SHA : 'unknown';
 const invocationId = (process.env.INVOCATION_ID || randomUUID()).replace(/[^a-zA-Z0-9-]/g, '').slice(0, 64);
 const deployMarkerKey = () => prefix + ':worker:deploy-marker';
 let cycle = 0;
@@ -644,6 +672,11 @@ async function bootstrap() {
 
   const deadline = Date.now() + START_BUDGET_MS;
   const budget = (promise, code) => withDeadline(promise, deadline - Date.now(), code);
+
+  if (READ_HEARTBEAT) {
+    await readHeartbeat(budget);
+    return shutdown('HEARTBEAT_READ', 0);
+  }
 
   openPool();
   await probeDatabase(budget);

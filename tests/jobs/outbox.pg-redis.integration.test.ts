@@ -121,6 +121,27 @@ suite('Phase 4 worker startup against real Redis and PostgreSQL', () => {
     expect(result.output).not.toContain('READY');
   });
 
+  it('--heartbeat reports the pulse, the marker and real TTLs, and writes nothing', async () => {
+    // Earlier tests may leave an unexpired pulse behind; start from a clean pair.
+    await redis.del('erp:ci:v1:jobs:worker:heartbeat', 'erp:ci:v1:jobs:worker:deploy-marker');
+    const before = await keys();
+    await redis.set('erp:ci:v1:jobs:worker:heartbeat', 'ok:1700000000000', 'PX', 20_000);
+    await redis.set('erp:ci:v1:jobs:worker:deploy-marker', 'v1:' + 'b'.repeat(40) + ':inv1:3:ok:1700000000000', 'PX', 20_000);
+    try {
+      const result = await run(['--heartbeat'], goodEnv);
+      expect(result.code).toBe(0);
+      expect(result.output).toContain('public=ok:1700000000000');
+      expect(result.output).toContain('marker=v1:' + 'b'.repeat(40) + ':inv1:3:ok:1700000000000');
+      const ttl = Number(/publicTtlMs=(-?\d+)/.exec(result.output)?.[1]);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(20_000);
+      expect(result.output).not.toContain('READY');
+    } finally {
+      await redis.del('erp:ci:v1:jobs:worker:heartbeat', 'erp:ci:v1:jobs:worker:deploy-marker');
+    }
+    expect(await keys()).toEqual(before);
+  });
+
   it('wrong password fails fast and permanently with no keys created', async () => {
     const before = await keys();
     const result = await run([], { ...goodEnv,

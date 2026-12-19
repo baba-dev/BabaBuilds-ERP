@@ -245,6 +245,42 @@ jobs:
           target: /tmp/erp-systemd-${{ needs.provenance.outputs.sha }}
           strip_components: 2
 
+      - name: Copy reviewed ERP-worker hold guard to ERP VPS
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          source: "scripts/operations/erp-worker-hold.sh"
+          target: /tmp/erp-worker-hold-${{ needs.provenance.outputs.sha }}
+          strip_components: 2
+
+      - name: Hold a failed or inactive worker before the shared runtime switch
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_SHA
+          command_timeout: 5m
+          script_stop: true
+          script: |
+            set -euo pipefail
+            [[ "$DEPLOY_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 1
+            incoming="/tmp/erp-worker-hold-$DEPLOY_SHA/erp-worker-hold.sh"
+            test -f "$incoming"
+            test ! -L "$incoming"
+            test "$(sudo -n git hash-object "$incoming")" = "aea78b45c904015e20fda34fd50e9bbc76f5ad4b" || {
+              echo ERP_WORKER_HOLD_OPERATOR_BLOB_MISMATCH; exit 1;
+            }
+            sudo -n install -o root -g root -m 0750 "$incoming" /usr/local/sbin/erp-worker-hold
+            # Worker-only: installs the ExecCondition guard and, for a failed or inactive
+            # worker, a root-owned hold. Preserves any prior mask or intentional stop. If the
+            # guard cannot be shown effective this step fails and the runtime is NOT switched.
+            sudo -n /usr/local/sbin/erp-worker-hold ensure
+            rm -f -- "$incoming"
+            rmdir -- "/tmp/erp-worker-hold-$DEPLOY_SHA" 2>/dev/null || true
+
       - name: Activate only ERP systemd service and verify Node26
         uses: appleboy/ssh-action@v1.2.5
         with:

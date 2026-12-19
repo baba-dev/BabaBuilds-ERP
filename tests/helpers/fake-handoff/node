@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -u
+F=$FAKE
+[[ ${1:-} == -v ]] && { echo v26.13.1; exit 0; }
+mode=${*: -1}
+if [[ $mode == --check ]]; then
+  [[ $(cat "$F/check.mode" 2>/dev/null || echo ok) == ok ]] && { echo CHECK_OK; exit 0; } || exit 1
+fi
+hb=$(cat "$F/hb.mode" 2>/dev/null || echo healthy)
+[[ $hb == unreachable ]] && exit 1
+n=$(( $(cat "$F/hb.calls" 2>/dev/null || echo 0) + 1 )); echo $n > "$F/hb.calls"
+inv=$(cat "$F/u/bababuilds-erp-worker/inv" 2>/dev/null || echo 00000000000000000000000000000001)
+sha=$(cat "$F/hb.sha"); ms=$(( $(date +%s%N) / 1000000 )); cyc=$n; st=ok; ttl=20000
+case $hb in
+  stale) ms=1000000000000; cyc=5;;
+  degraded) st=degraded;;
+  otherinv) inv=ffffffffffffffffffffffffffffffff;;
+  othersha) sha=$(printf 'c%.0s' $(seq 40));;
+  frozen) cyc=7;;
+  nottl) ttl=-1;;
+  breaksibling) [[ $n -ge 2 ]] && mkdir -p "$F/u/clubkeep-web" && printf inactive > "$F/u/clubkeep-web/active";;
+  mutateactive) [[ $n -ge 2 ]] && printf '%s\n' "$(printf 'd%.0s' $(seq 40))" > "$ERP_OPS_ROOT/var/lib/bababuilds-erp/deployment/active.sha";;
+esac
+pub=$st:$ms; [[ $hb == nopublic ]] && pub=ok:1
+echo "public=$pub"; echo "marker=v1:$sha:$inv:$cyc:$st:$ms"; echo "publicTtlMs=$ttl"; echo "markerTtlMs=$ttl"
