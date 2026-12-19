@@ -270,7 +270,7 @@ jobs:
             incoming="/tmp/erp-worker-hold-$DEPLOY_SHA/erp-worker-hold.sh"
             test -f "$incoming"
             test ! -L "$incoming"
-            test "$(sudo -n git hash-object "$incoming")" = "aea78b45c904015e20fda34fd50e9bbc76f5ad4b" || {
+            test "$(sudo -n git hash-object "$incoming")" = "2b47f8ef54b3650bff3b4af1afd330be0acb85a1" || {
               echo ERP_WORKER_HOLD_OPERATOR_BLOB_MISMATCH; exit 1;
             }
             sudo -n install -o root -g root -m 0750 "$incoming" /usr/local/sbin/erp-worker-hold

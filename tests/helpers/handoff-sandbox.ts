@@ -78,7 +78,7 @@ export class Sandbox {
   env(extra: Record<string, string> = {}): string[] {
     const base: Record<string, string> = {
       PATH: `${this.bin}:${process.env.PATH}`, FAKE: this.fake, FAKENODE: this.node, HOLDSCRIPT: HOLD,
-      ERP_OPS_ROOT: this.root, ERP_NODE_BIN: this.node, ERP_PROC_ROOT: path.join(this.fake, 'proc'),
+      ERP_OPS_ROOT: this.root, ERP_OPS_UID: String(process.getuid?.() ?? 0), ERP_OPS_GID: String(process.getgid?.() ?? 0), ERP_NODE_BIN: this.node, ERP_PROC_ROOT: path.join(this.fake, 'proc'),
       ERP_PSQL_CMD: path.join(this.bin, 'psql'), ERP_BOOT_ID_FILE: path.join(this.fake, 'boot_id'),
       ERP_HOLD_CMD: path.join(this.dir, 'hold-cmd'), ERP_SYNC_READY_SECONDS: '4', ERP_SYNC_POLL_SECONDS: '0.1',
       ERP_SYNC_STOP_BUDGET_SECONDS: '5', ERP_HOLD_STOP_BUDGET_SECONDS: '5', DEPLOY_SHA: NEW_SHA, ...extra,
@@ -92,8 +92,7 @@ export class Sandbox {
   }
   private argv(script: string, args: string[], extra: Record<string, string>) {
     this.wrapper();
-    const cmd = ['env', ...this.env(extra), 'bash', script, ...args];
-    return process.getuid?.() === 0 ? cmd : ['sudo', '-n', ...cmd];
+    return ['env', ...this.env(extra), 'bash', script, ...args];
   }
   run(script: 'sync' | 'hold', args: string[] = [], extra: Record<string, string> = {}) {
     const argv = this.argv(script === 'sync' ? SYNC : HOLD, args, extra);
@@ -112,5 +111,5 @@ export class Sandbox {
   }
   hold(...args: string[]) { return this.run('hold', args); }
   sync(extra: Record<string, string> = {}) { return this.run('sync', [], extra); }
-  cleanup() { try { rmSync(this.dir, { recursive: true, force: true }); } catch { /* sudo-owned */ } }
+  cleanup() { rmSync(this.dir, { recursive: true, force: true }); }
 }

@@ -107,13 +107,13 @@ jobs:
             sync="/tmp/erp-phase5-sitewide-$DEPLOY_SHA/erp-phase5-worker-sync.sh"
             test -f "$sync"
             test ! -L "$sync"
-            test "$(sudo -n git hash-object "$sync")" = "a2502aac7acf76e487c078b70898f45b798f5891" || {
+            test "$(sudo -n git hash-object "$sync")" = "d7f5e9e0dc8ad8f66e157c01f6712be106bd1c1a" || {
               echo ERP_PHASE5_WORKER_SYNC_OPERATOR_BLOB_MISMATCH; exit 1;
             }
             hold="/tmp/erp-phase5-sitewide-$DEPLOY_SHA/erp-worker-hold.sh"
             test -f "$hold"
             test ! -L "$hold"
-            test "$(sudo -n git hash-object "$hold")" = "aea78b45c904015e20fda34fd50e9bbc76f5ad4b" || {
+            test "$(sudo -n git hash-object "$hold")" = "2b47f8ef54b3650bff3b4af1afd330be0acb85a1" || {
               echo ERP_WORKER_HOLD_OPERATOR_BLOB_MISMATCH; exit 1;
             }
             sudo -n install -o root -g root -m 0750 "$hold" /usr/local/sbin/erp-worker-hold

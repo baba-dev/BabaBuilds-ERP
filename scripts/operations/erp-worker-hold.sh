@@ -19,6 +19,11 @@
 # ERP_OPS_ROOT prefixes every path so the operator can be tested in a sandbox.
 set -Eeuo pipefail
 R=${ERP_OPS_ROOT:-}
+# Ownership expectations. In production they are root. Only when ERP_OPS_ROOT redirects every
+# path into a sandbox may ERP_OPS_UID/ERP_OPS_GID stand in for root, so tests can run unprivileged;
+# with no sandbox prefix the override is ignored and root is required.
+OPS_UID=0; OPS_GID=0
+if [[ -n $R ]]; then OPS_UID=${ERP_OPS_UID:-0}; OPS_GID=${ERP_OPS_GID:-0}; fi
 worker=bababuilds-erp-worker.service
 STATE=$R/var/lib/bababuilds-erp/worker-hold
 HOLD=$STATE/hold
@@ -39,13 +44,13 @@ root_file() { [[ -f $1 && ! -L $1 && $(stat -c '%u:%a' "$1") == "$2" ]]; }
 boot_id() { tr -d '[:space:]' < "$BOOT_ID_FILE"; }
 
 lock() {
-  install -d -o root -g root -m 0700 "$STATE"
+  install -d -o "$OPS_UID" -g "$OPS_GID" -m 0700 "$STATE"
   exec 8> "$STATE/lock"
   flock -w 30 8 || stop 'worker hold lock busy'
 }
 
 cmd=${1:-}
-[[ $EUID == 0 ]] || stop 'root required'
+[[ $EUID == "$OPS_UID" ]] || stop 'root required'
 
 case $cmd in
 guard)
@@ -53,7 +58,7 @@ guard)
   # allowed, by an exception that is root-owned, bound to this boot and to the SHA
   # that is active now. The exception is consumed before the start is allowed.
   [[ -e $HOLD || -L $HOLD ]] || exit 0
-  if root_file "$EXCEPTION" 0:600 && sha_ok "$(cat "$ACTIVE" 2>/dev/null || true)"; then
+  if root_file "$EXCEPTION" "$OPS_UID:600" && sha_ok "$(cat "$ACTIVE" 2>/dev/null || true)"; then
     line=$(cat "$EXCEPTION")
     active=$(cat "$ACTIVE")
     if [[ $line == "sha=$active boot=$(boot_id) run="* ]] &&
@@ -68,12 +73,12 @@ guard)
   ;;
 ensure)
   lock
-  install -d -o root -g root -m 0755 "$DROPIN_DIR"
+  install -d -o "$OPS_UID" -g "$OPS_GID" -m 0755 "$DROPIN_DIR"
   want=$'[Service]\nExecCondition=/usr/local/sbin/erp-worker-hold guard\n'
   if [[ ! -f $DROPIN || $(cat "$DROPIN") != "${want%$'\n'}" ]]; then
     tmp=$(mktemp "$DROPIN.XXXXXX")
     printf '%s' "$want" > "$tmp"
-    chmod 0644 "$tmp"; chown root:root "$tmp"
+    chmod 0644 "$tmp"; chown "$OPS_UID:$OPS_GID" "$tmp"
     mv -f -- "$tmp" "$DROPIN"
   fi
   systemctl daemon-reload
@@ -96,7 +101,7 @@ ensure)
     echo 'ERP_WORKER_MASKED_PRESERVED'
   elif [[ $active != active ]]; then
     printf 'created=%s prior=%s reason=incident\n' "$(date -u +%FT%TZ)" "$active" > "$HOLD.new"
-    chmod 0600 "$HOLD.new"; chown root:root "$HOLD.new"
+    chmod 0600 "$HOLD.new"; chown "$OPS_UID:$OPS_GID" "$HOLD.new"
     mv -f -- "$HOLD.new" "$HOLD"
     echo "ERP_WORKER_HOLD_INSTALLED prior=$active"
   else
@@ -109,7 +114,7 @@ hold)
   lock
   if [[ ! -e $HOLD ]]; then
     printf 'created=%s reason=%s\n' "$(date -u +%FT%TZ)" "$reason" > "$HOLD.new"
-    chmod 0600 "$HOLD.new"; chown root:root "$HOLD.new"
+    chmod 0600 "$HOLD.new"; chown "$OPS_UID:$OPS_GID" "$HOLD.new"
     mv -f -- "$HOLD.new" "$HOLD"
   fi
   echo "ERP_WORKER_HOLD_INSTALLED reason=$reason"
@@ -121,9 +126,9 @@ grant)
   lock
   [[ -e $HOLD ]] || stop 'no hold to grant against'
   [[ $(cat "$ACTIVE" 2>/dev/null || true) == "$sha" ]] || stop 'active SHA differs from the approved SHA'
-  install -d -o root -g root -m 0700 "$RUN"
+  install -d -o "$OPS_UID" -g "$OPS_GID" -m 0700 "$RUN"
   printf 'sha=%s boot=%s run=%s\n' "$sha" "$(boot_id)" "$run" > "$EXCEPTION.new"
-  chmod 0600 "$EXCEPTION.new"; chown root:root "$EXCEPTION.new"
+  chmod 0600 "$EXCEPTION.new"; chown "$OPS_UID:$OPS_GID" "$EXCEPTION.new"
   mv -f -- "$EXCEPTION.new" "$EXCEPTION"
   echo "ERP_WORKER_START_EXCEPTION_GRANTED sha=$sha"
   ;;

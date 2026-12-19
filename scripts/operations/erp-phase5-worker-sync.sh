@@ -17,8 +17,13 @@
 # ERP_OPS_ROOT / ERP_* adapters exist so this can be tested against fakes.
 set -Eeuo pipefail
 R=${ERP_OPS_ROOT:-}
+# Ownership expectations. In production they are root. Only when ERP_OPS_ROOT redirects every
+# path into a sandbox may ERP_OPS_UID/ERP_OPS_GID stand in for root, so tests can run unprivileged;
+# with no sandbox prefix the override is ignored and root is required.
+OPS_UID=0; OPS_GID=0
+if [[ -n $R ]]; then OPS_UID=${ERP_OPS_UID:-0}; OPS_GID=${ERP_OPS_GID:-0}; fi
 stop() { echo "ERP_PHASE5_WORKER_SYNC_BLOCKED: $*" >&2; exit 1; }
-[[ $EUID == 0 ]] || stop 'root required'
+[[ $EUID == "$OPS_UID" ]] || stop 'root required'
 [[ ${DEPLOY_SHA:-} =~ ^[a-f0-9]{40}$ ]] || stop 'reviewed DEPLOY_SHA missing'
 mode=${WORKER_SYNC_MODE:-handoff}
 [[ $mode == handoff || $mode == recover ]] || stop 'unknown WORKER_SYNC_MODE'
@@ -78,7 +83,7 @@ runtime_re="^${releases}/sha-${DEPLOY_SHA}-[0-9]{8}T[0-9]{6}Z/runtime\$"
 for file in "${modules[@]}"; do
   [[ -s $runtime/$file && ! -L $runtime/$file ]] || stop "required worker module missing: $file"
 done
-[[ -f $marker && ! -L $marker && $(stat -c '%u:%a' "$marker") == 0:600 ]] ||
+[[ -f $marker && ! -L $marker && $(stat -c '%u:%a' "$marker") == "$OPS_UID:600" ]] ||
   stop 'sitewide activation receipt missing or invalid; a missing receipt on an activated host is a blocked recovery, not permission to activate again'
 old_sha=$(cat "$marker")
 [[ $old_sha =~ ^[a-f0-9]{40}$ ]] || stop 'invalid previous receipt SHA'
@@ -88,7 +93,7 @@ for unit in "$web" "${siblings[@]}"; do
 done
 for unit in "$web" "$worker"; do
   conf="$R/etc/systemd/system/$unit.d/zz-erp-phase5-sitewide.conf"
-  [[ -f $conf && ! -L $conf && $(stat -c '%u:%a' "$conf") == 0:644 ]] ||
+  [[ -f $conf && ! -L $conf && $(stat -c '%u:%a' "$conf") == "$OPS_UID:644" ]] ||
     stop "sitewide override invalid: $unit"
   for line in ERP_REDIS_ENABLED=true ERP_REDIS_JOBS_ENABLED=true \
     ERP_REDIS_JOB_WORKER_ENABLED=true ERP_REDIS_EXTERNAL_DELIVERY_SCOPE=sitewide \
@@ -102,7 +107,7 @@ done
 [[ $("$node_bin" -v 2>/dev/null || true) == v26.13.1 ]] || stop 'Node 26.13.1 binary changed or missing'
 
 # ---- host deployment lock (the promoter's lock file) --------------------------
-install -d -o root -g root -m 0700 "$(dirname "$lock_file")"
+install -d -o "$OPS_UID" -g "$OPS_GID" -m 0700 "$(dirname "$lock_file")"
 exec 9> "$lock_file"
 flock -n 9 || stop 'concurrent promotion or recovery holds the host deployment lock'
 # Identity is rechecked after the lock: the SHA could have moved while waiting.
@@ -184,7 +189,7 @@ siblings_ok() {
 
 commit_receipt() {
   printf '%s\n' "$DEPLOY_SHA" > "$marker.new"
-  chmod 0600 "$marker.new"; chown root:root "$marker.new"
+  chmod 0600 "$marker.new"; chown "$OPS_UID:$OPS_GID" "$marker.new"
   mv -f -- "$marker.new" "$marker"
 }
 
@@ -248,7 +253,7 @@ fi
 
 # Worker is not active.
 if [[ $mode == handoff ]]; then
-  install -d -o root -g root -m 0700 "$(dirname "$recovery_file")"
+  install -d -o "$OPS_UID" -g "$OPS_GID" -m 0700 "$(dirname "$recovery_file")"
   printf 'sha=%s recorded=%s\n' "$DEPLOY_SHA" "$(date -u +%FT%TZ)" > "$recovery_file"
   echo "ERP_PHASE5_WORKER_RECOVERY_REQUIRED sha=$DEPLOY_SHA (web unaffected; worker held; protected recovery dispatch needed)"
   exit 75

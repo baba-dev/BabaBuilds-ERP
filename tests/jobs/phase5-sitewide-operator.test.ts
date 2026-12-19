@@ -44,7 +44,7 @@ describe('Phase 5 sitewide release operator', () => {
     expect(() => execFileSync('bash', ['-n', syncPath], { timeout: 15_000 })).not.toThrow();
     const source = readFileSync(syncPath, 'utf8');
     expect(script).toContain('exec /usr/local/sbin/erp-phase5-worker-sync');
-    expect(workflow).toContain('a2502aac7acf76e487c078b70898f45b798f5891');
+    expect(workflow).toContain('d7f5e9e0dc8ad8f66e157c01f6712be106bd1c1a');
     expect(source).toContain('ERP_PHASE5_WORKER_SYNC_PASS');
     expect(source).toContain('sitewide-activated.sha');
     expect(source).toContain('CLAIMED');
