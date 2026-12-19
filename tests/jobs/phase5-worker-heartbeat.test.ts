@@ -27,6 +27,7 @@ describe('Phase 5 worker liveness, isolated Redis and health safety', () => {
     expect(worker).toContain("prefix + ':worker:heartbeat'");
     expect(worker).toContain('HEARTBEAT_TTL_MS = 35_000');
     expect(worker).toContain("await client.set(heartbeatKey");
+    expect(worker).toContain('queue.getBackend().client');
     expect(worker).toContain('await heartbeat(reconcilerHealthy)');
     expect(health).toContain("config.namespace + ':jobs:worker:heartbeat'");
     expect(health).not.toContain('payloadJson');

@@ -3,82 +3,306 @@
  * ERP Phase 4: isolated BullMQ worker and PostgreSQL outbox reconciler.
  * Run ONLY through a separately approved ERP worker systemd unit.
  * Never import web request Redis clients or Next.js route handlers here.
+ *
+ * Startup is fail-closed: nothing consumes, publishes or schedules until every
+ * check passes inside one bounded budget. `--check` runs the same checks with
+ * read-only probes and no consumer, queue, heartbeat or provider call.
  */
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import process from 'node:process';
-import pg from 'pg';
-import { Queue, Worker } from 'bullmq';
-import { processNotificationDelivery, workerNotificationChannels } from './notification-delivery.mjs';
-import {
-  processReportDelivery, workerReportFlag, reconcileAcceptedReportSchedules,
-} from './report-delivery.mjs';
 
+const CHECK_ONLY = process.argv.includes('--check');
 const KIND = 'inapp_task_deadline_v1';
 const QUEUE_NAME = 'internal-inapp';
 const MAX_BATCH = 100;
 const POLL_MS = 10_000;
 // Heartbeat is an expiring Redis key, not a permanent flag or process-local guess.
 const HEARTBEAT_TTL_MS = 35_000;
+const START_BUDGET_MS = 20_000;
+const CLEANUP_BUDGET_MS = 10_000;
+// Permanent configuration/driver defects exit 78 so a unit can refuse to restart them.
+const EXIT_FAILED = 1;
+const EXIT_PERMANENT = 78;
 
-function fail(message) {
-  console.error('[erp-worker] ' + message);
-  process.exitCode = 1;
-  throw new Error(message);
+class StartupError extends Error {
+  constructor(code, permanent = false) {
+    super(code);
+    this.code = code;
+    this.permanent = permanent;
+  }
 }
 
+// ---- lifecycle first: signals, sanitized fatal reporting, cleanup registry ----
+let stopping = false;
+let shutdownPromise = null;
+let ready = false;
+const cleanups = [];
+const onCleanup = (name, fn) => { cleanups.push({ name, fn }); };
+
+function shutdown(reason, exitCode) {
+  if (shutdownPromise) return shutdownPromise;
+  stopping = true;
+  shutdownPromise = (async () => {
+    console.log('[erp-worker] DRAINING');
+    let timer;
+    const deadline = new Promise((resolve) => { timer = setTimeout(resolve, CLEANUP_BUDGET_MS); });
+    const closing = (async () => {
+      for (const item of cleanups.splice(0).reverse()) {
+        await Promise.resolve().then(item.fn).catch(() => undefined);
+      }
+    })();
+    await Promise.race([closing, deadline]);
+    clearTimeout(timer);
+    process.exit(exitCode);
+  })();
+  return shutdownPromise;
+}
+
+let fatalReported = false;
+function fatal(error) {
+  if (fatalReported) return shutdownPromise ?? shutdown('FATAL', EXIT_FAILED);
+  fatalReported = true;
+  const code = error instanceof StartupError ? error.code : 'WORKER_FATAL';
+  console.error('[erp-worker] ' + code);
+  return shutdown(code, error instanceof StartupError && error.permanent ? EXIT_PERMANENT : EXIT_FAILED);
+}
+
+process.on('SIGTERM', () => void shutdown('SIGTERM', 0));
+process.on('SIGINT', () => void shutdown('SIGINT', 0));
+process.on('unhandledRejection', () => void fatal(new StartupError('UNHANDLED_REJECTION')));
+process.on('uncaughtException', () => void fatal(new StartupError('UNCAUGHT_EXCEPTION')));
+
+// During startup an unreachable Redis can emit one error per reconnect: log each code once.
+const startupLogged = new Set();
+let lastRedisClass = null;
+function classifyRedis(error) {
+  const text = String(error?.message ?? '');
+  if (/WRONGPASS|NOAUTH|invalid password/i.test(text)) return 'REDIS_AUTH_FAILED';
+  if (/NOPERM/i.test(text)) return 'REDIS_ACL_DENIED';
+  return null;
+}
+function redisError(code) {
+  return (error) => {
+    const known = classifyRedis(error);
+    if (known && !ready) {
+      // Credentials and ACLs cannot heal by waiting: stop the whole startup now.
+      lastRedisClass = known;
+      void fatal(new StartupError(known, true));
+      return;
+    }
+    if (ready || !startupLogged.has(code)) {
+      startupLogged.add(code);
+      console.error('[erp-worker] ' + code);
+    }
+  };
+}
+
+// ---- configuration (no resources are created here) ----
 const yes = (key) => process.env[key]?.trim().toLowerCase() === 'true';
 
-if (!yes('ERP_REDIS_ENABLED') || !yes('ERP_REDIS_JOBS_ENABLED') ||
-    !yes('ERP_REDIS_JOB_WORKER_ENABLED')) {
-  fail('WORKER_DISABLED');
+function readConfig() {
+  const bad = (code) => new StartupError(code, true);
+  if (!yes('ERP_REDIS_ENABLED') || !yes('ERP_REDIS_JOBS_ENABLED') ||
+      !yes('ERP_REDIS_JOB_WORKER_ENABLED')) throw bad('WORKER_DISABLED');
+  if (!process.env.DATABASE_URL) throw bad('DATABASE_NOT_CONFIGURED');
+  const namespace = process.env.ERP_REDIS_NAMESPACE || 'erp:production:v1';
+  if (!/^erp:[a-z0-9][a-z0-9._:-]{2,60}$/.test(namespace)) throw bad('INVALID_NAMESPACE');
+  let endpoint;
+  try { endpoint = new URL(process.env.ERP_REDIS_JOB_URL || ''); }
+  catch { throw bad('INVALID_JOB_ENDPOINT'); }
+  if (endpoint.protocol !== 'redis:' || endpoint.hostname !== '127.0.0.1' ||
+      endpoint.port !== '6387' || endpoint.username !== 'erp_jobs' ||
+      !endpoint.password || !['', '/', '/0'].includes(endpoint.pathname) ||
+      endpoint.search || endpoint.hash) throw bad('UNSAFE_JOB_ENDPOINT');
+  return {
+    prefix: namespace + ':jobs',
+    connection: {
+      host: '127.0.0.1', port: 6387, username: 'erp_jobs',
+      password: decodeURIComponent(endpoint.password),
+      maxRetriesPerRequest: null,
+      connectTimeout: 5000,
+    },
+  };
 }
-if (!process.env.DATABASE_URL) fail('DATABASE_NOT_CONFIGURED');
-const namespace = process.env.ERP_REDIS_NAMESPACE || 'erp:production:v1';
-if (!/^erp:[a-z0-9][a-z0-9._:-]{2,60}$/.test(namespace)) fail('INVALID_NAMESPACE');
 
-let endpoint;
-try { endpoint = new URL(process.env.ERP_REDIS_JOB_URL || ''); }
-catch { fail('INVALID_JOB_ENDPOINT'); }
-if (endpoint.protocol !== 'redis:' || endpoint.hostname !== '127.0.0.1' ||
-    endpoint.port !== '6387' || endpoint.username !== 'erp_jobs' ||
-    !endpoint.password || !['', '/', '/0'].includes(endpoint.pathname) ||
-    endpoint.search || endpoint.hash) fail('UNSAFE_JOB_ENDPOINT');
-
-const connection = {
-  host: '127.0.0.1', port: 6387, username: 'erp_jobs',
-  password: decodeURIComponent(endpoint.password),
-  maxRetriesPerRequest: null,
-  connectTimeout: 5000,
-};
-const prefix = namespace + ':jobs';
-const heartbeatKey = prefix + ':worker:heartbeat';
-const pool = new pg.Pool({
-  connectionString: process.env.DATABASE_URL,
-  max: 2,
-  connectionTimeoutMillis: 5000,
-  idleTimeoutMillis: 15000,
-  application_name: 'bababuilds-erp-worker',
-});
-pool.on('error', () => console.error('[erp-worker] POSTGRES_IDLE_ERROR'));
-
-const reportWorkspace = workerReportFlag();
-const reportQueue = reportWorkspace ? new Queue('scheduled-report-email', {
-  connection, prefix,
-  defaultJobOptions: { attempts: 1, removeOnComplete: true, removeOnFail: true },
-}) : null;
-reportQueue?.on('error', () => console.error('[erp-worker] REPORT_QUEUE_ERROR'));
-const reportWorker = reportWorkspace ? new Worker('scheduled-report-email', async (job) => {
-  if (job.name !== 'scheduled_report_email_v1' ||
-      !job.data || Object.keys(job.data).sort().join(',') !== 'deliveryId') {
-    throw new Error('INVALID_REPORT_JOB');
+// The runtime driver must resolve from the worker AND from BullMQ's own location.
+function checkDrivers() {
+  try {
+    const here = createRequire(import.meta.url);
+    here.resolve('ioredis');
+    const bullEntry = here.resolve('bullmq');
+    createRequire(bullEntry)('ioredis');
+  } catch {
+    throw new StartupError('DRIVER_MISSING', true);
   }
-  await processReportDelivery(pool, job.data.deliveryId, reportWorkspace);
-}, {
-  connection, prefix, concurrency: 1,
-  limiter: { max: 6, duration: 60000 },
-  lockDuration: 90000,
-}) : null;
-reportWorker?.on('error', () => console.error('[erp-worker] REPORT_WORKER_ERROR'));
+}
+
+function withDeadline(promise, remainingMs, code) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new StartupError(code)), Math.max(1, remainingMs));
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// ---- runtime handles, assigned only by bootstrap() after configuration passes ----
+let pg; let Queue; let Worker;
+let processNotificationDelivery; let workerNotificationChannels;
+let processReportDelivery; let workerReportFlag; let reconcileAcceptedReportSchedules;
+let connection; let prefix; let heartbeatKey;
+let pool; let reportWorkspace; let notificationFlags; let notificationsActive;
+let queue; let worker;
+let reportQueue = null; let reportWorker = null;
+let notificationQueue = null; let notificationWorker = null;
+const notificationQueueName = 'notification-delivery';
+
+async function importRuntime() {
+  try {
+    [{ default: pg }, { Queue, Worker }] = await Promise.all([import('pg'), import('bullmq')]);
+    ({ processNotificationDelivery, workerNotificationChannels } = await import('./notification-delivery.mjs'));
+    ({ processReportDelivery, workerReportFlag, reconcileAcceptedReportSchedules } =
+      await import('./report-delivery.mjs'));
+  } catch {
+    throw new StartupError('MODULE_LOAD_FAILED', true);
+  }
+}
+
+function openPool() {
+  pool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: 2,
+    connectionTimeoutMillis: 5000,
+    idleTimeoutMillis: 15000,
+    application_name: 'bababuilds-erp-worker',
+  });
+  pool.on('error', () => console.error('[erp-worker] POSTGRES_IDLE_ERROR'));
+  onCleanup('postgres', () => pool.end());
+}
+
+// Read-only database probes shared by --check and live startup.
+async function probeDatabase(budget) {
+  try { await budget(pool.query('SELECT 1'), 'POSTGRES_UNAVAILABLE'); }
+  catch (error) { throw error instanceof StartupError ? error : new StartupError('POSTGRES_UNAVAILABLE'); }
+  try {
+    await budget(pool.query('SELECT "id" FROM "ErpJobOutbox" LIMIT 0'), 'POSTGRES_SCHEMA_MISSING');
+    if (reportWorkspace || notificationsActive) {
+      await budget(pool.query('SELECT "id" FROM "ErpJobDelivery" LIMIT 0'), 'POSTGRES_SCHEMA_MISSING');
+    }
+  } catch (error) {
+    throw error instanceof StartupError ? error : new StartupError('POSTGRES_SCHEMA_MISSING', true);
+  }
+}
+
+function enabledQueueNames() {
+  return [QUEUE_NAME,
+    ...(reportWorkspace ? ['scheduled-report-email'] : []),
+    ...(notificationsActive ? [notificationQueueName] : [])];
+}
+
+function redisFailure(error) {
+  const known = lastRedisClass || classifyRedis(error);
+  if (known) throw new StartupError(known, true);
+  throw error instanceof StartupError ? error : new StartupError('REDIS_NOT_READY');
+}
+
+// Connection-only probe: no processor, no autorun, no queue metadata, no writes.
+async function probeRedis(budget) {
+  const probes = enabledQueueNames().map((name) => {
+    const probe = new Worker(name, null, { connection, prefix, autorun: false });
+    probe.on('error', redisError('REDIS_PROBE_ERROR'));
+    onCleanup('probe:' + name, () => probe.close(true));
+    return probe;
+  });
+  try {
+    await budget(Promise.all(probes.map((probe) => probe.waitUntilReady())), 'REDIS_NOT_READY');
+    // A read inside the allowed prefix proves AUTH and the ACL key pattern.
+    const client = await budget(probes[0].getBackend().client, 'REDIS_NOT_READY');
+    await budget(client.get(heartbeatKey), 'REDIS_NOT_READY');
+  } catch (error) {
+    redisFailure(error);
+  }
+}
+
+// Every consumer is built with autorun:false and its error handler attached
+// before anything can be fetched; each handle registers its own cleanup at once.
+function buildQueue(name, defaultJobOptions, errorCode) {
+  const created = new Queue(name, { connection, prefix, defaultJobOptions });
+  created.on('error', redisError(errorCode));
+  onCleanup('queue:' + name, () => created.close());
+  return created;
+}
+function buildWorker(name, processor, options, errorCode) {
+  const created = new Worker(name, processor, { connection, prefix, autorun: false, ...options });
+  created.on('error', redisError(errorCode));
+  onCleanup('worker:' + name, () => created.close());
+  return created;
+}
+
+function buildConsumers() {
+  if (reportWorkspace) {
+    reportQueue = buildQueue('scheduled-report-email',
+      { attempts: 1, removeOnComplete: true, removeOnFail: true }, 'REPORT_QUEUE_ERROR');
+    reportWorker = buildWorker('scheduled-report-email', async (job) => {
+      if (job.name !== 'scheduled_report_email_v1' ||
+          !job.data || Object.keys(job.data).sort().join(',') !== 'deliveryId') {
+        throw new Error('INVALID_REPORT_JOB');
+      }
+      await processReportDelivery(pool, job.data.deliveryId, reportWorkspace);
+    }, {
+      concurrency: 1,
+      limiter: { max: 6, duration: 60000 },
+      lockDuration: 90000,
+    }, 'REPORT_WORKER_ERROR');
+  }
+  if (notificationsActive) {
+    // A separate queue makes legacy in-app deadlines independent of SMTP/WebPush.
+    // PG status is authoritative. Failed transport jobs can be published
+    // again only if the delivery row is still PENDING.
+    notificationQueue = buildQueue(notificationQueueName,
+      { attempts: 1, removeOnComplete: true, removeOnFail: true }, 'NOTIFICATION_QUEUE_ERROR');
+    notificationWorker = buildWorker(notificationQueueName, async (job) => {
+      if (!job.data || Object.keys(job.data).sort().join(',') !== 'deliveryId' ||
+          job.name !== 'notification_delivery_v1') {
+        throw new Error('INVALID_NOTIFICATION_JOB');
+      }
+      await processNotificationDelivery(pool, job.data.deliveryId, notificationFlags);
+    }, {
+      concurrency: 2,
+      limiter: { max: 20, duration: 60000 },
+      lockDuration: 30000,
+    }, 'NOTIFICATION_WORKER_ERROR');
+  }
+  queue = buildQueue(QUEUE_NAME, {
+    attempts: 5,
+    backoff: { type: 'exponential', delay: 5000 },
+    removeOnComplete: { age: 86400, count: 1000 },
+    removeOnFail: false,
+  }, 'REDIS_QUEUE_ERROR');
+  worker = buildWorker(QUEUE_NAME, async (job) => {
+    if (job.name !== KIND || !job.data || Object.keys(job.data).sort().join(',') !== 'outboxId') {
+      throw new Error('INVALID_JOB_TYPE');
+    }
+    try {
+      await deliverDeadline(job.data.outboxId);
+    } catch {
+      // Errors, DB contents and customer data never appear in logs or Redis.
+      await pool.query(
+        'UPDATE "ErpJobOutbox" SET "attempts"="attempts"+1, "lastError"=$2, "updatedAt"=NOW() WHERE "id"=$1 AND "status"=$3',
+        [job.data.outboxId, 'PROCESSING_FAILED', 'PENDING'],
+      ).catch(() => undefined);
+      throw new Error('PROCESSING_FAILED');
+    }
+  }, { concurrency: 2, lockDuration: 30000 }, 'WORKER_CONNECTION_ERROR');
+  worker.on('failed', (job) => {
+    if (!job || !job.data?.outboxId) return;
+    if (job.attemptsMade < (job.opts.attempts ?? 5)) return;
+    void pool.query(
+      'UPDATE "ErpJobOutbox" SET "status"=$2, "lastError"=$3, "updatedAt"=NOW() WHERE "id"=$1 AND "status"=$4',
+      [job.data.outboxId, 'FAILED', 'RETRIES_EXHAUSTED', 'PENDING'],
+    ).catch(() => console.error('[erp-worker] FAILED_MARKER_ERROR'));
+  });
+}
 
 let lastReportRepairAt = 0;
 async function publishReportPending() {
@@ -100,34 +324,6 @@ async function publishReportPending() {
   }
 }
 
-const notificationFlags = workerNotificationChannels();
-const notificationsActive = notificationFlags.email || notificationFlags.push;
-// A separate queue makes legacy in-app deadlines independent of SMTP/WebPush.
-const notificationQueueName = 'notification-delivery';
-const notificationQueue = notificationsActive ? new Queue(notificationQueueName, {
-  connection, prefix,
-  defaultJobOptions: {
-    attempts: 1, removeOnComplete: true,
-    // PG status is authoritative. Failed transport jobs can be published
-    // again only if the delivery row is still PENDING.
-    removeOnFail: true,
-  },
-}) : null;
-notificationQueue?.on('error', () => console.error('[erp-worker] NOTIFICATION_QUEUE_ERROR'));
-
-const notificationWorker = notificationsActive ? new Worker(notificationQueueName, async (job) => {
-  if (!job.data || Object.keys(job.data).sort().join(',') !== 'deliveryId' ||
-      job.name !== 'notification_delivery_v1') {
-    throw new Error('INVALID_NOTIFICATION_JOB');
-  }
-  await processNotificationDelivery(pool, job.data.deliveryId, notificationFlags);
-}, {
-  connection, prefix, concurrency: 2,
-  limiter: { max: 20, duration: 60000 },
-  lockDuration: 30000,
-}) : null;
-notificationWorker?.on('error', () => console.error('[erp-worker] NOTIFICATION_WORKER_ERROR'));
-
 async function publishNotificationPending() {
   if (!notificationQueue || (!notificationFlags.workspaceId && !notificationFlags.sitewide)) return;
   const rows = await pool.query(
@@ -147,17 +343,6 @@ async function publishNotificationPending() {
       { jobId: row.id, attempts: 1, removeOnComplete: true });
   }
 }
-
-const queue = new Queue(QUEUE_NAME, {
-  connection, prefix,
-  defaultJobOptions: {
-    attempts: 5,
-    backoff: { type: 'exponential', delay: 5000 },
-    removeOnComplete: { age: 86400, count: 1000 },
-    removeOnFail: false,
-  },
-});
-queue.on('error', () => console.error('[erp-worker] REDIS_QUEUE_ERROR'));
 
 function dueDateLabel(value) {
   return new Intl.DateTimeFormat('en-GB', {
@@ -236,35 +421,7 @@ async function deliverDeadline(outboxId) {
   }
 }
 
-const worker = new Worker(QUEUE_NAME, async (job) => {
-  if (job.name !== KIND || !job.data || Object.keys(job.data).sort().join(',') !== 'outboxId') {
-    throw new Error('INVALID_JOB_TYPE');
-  }
-  try {
-    await deliverDeadline(job.data.outboxId);
-  } catch {
-    // Errors, DB contents and customer data never appear in logs or Redis.
-    await pool.query(
-      'UPDATE "ErpJobOutbox" SET "attempts"="attempts"+1, "lastError"=$2, "updatedAt"=NOW() WHERE "id"=$1 AND "status"=$3',
-      [job.data.outboxId, 'PROCESSING_FAILED', 'PENDING'],
-    ).catch(() => undefined);
-    throw new Error('PROCESSING_FAILED');
-  }
-}, {
-  connection, prefix, concurrency: 2, lockDuration: 30000,
-});
-worker.on('error', () => console.error('[erp-worker] WORKER_CONNECTION_ERROR'));
-worker.on('failed', (job) => {
-  if (!job || !job.data?.outboxId) return;
-  if (job.attemptsMade < (job.opts.attempts ?? 5)) return;
-  void pool.query(
-    'UPDATE "ErpJobOutbox" SET "status"=$2, "lastError"=$3, "updatedAt"=NOW() WHERE "id"=$1 AND "status"=$4',
-    [job.data.outboxId, 'FAILED', 'RETRIES_EXHAUSTED', 'PENDING'],
-  ).catch(() => console.error('[erp-worker] FAILED_MARKER_ERROR'));
-});
-
 let publishing = false;
-let stopping = false;
 
 // Recurring expenses and the "bills to pay" digest. The logic lives in the web app
 // (runDueRecurring is idempotent: a date already posted is skipped, and the digest
@@ -278,7 +435,7 @@ const expenseCronSecret = process.env.CRON_SECRET || '';
 const expenseCronActive = process.env.ERP_EXPENSE_CRON_ENABLED?.trim().toLowerCase() !== 'false' &&
   expenseCronSecret.length > 0;
 const expenseCronPort = /^[0-9]{2,5}$/.test(process.env.PORT || '') ? process.env.PORT : '3000';
-let expenseCronNextAt = Date.now() + EXPENSE_CRON_FIRST_MS;
+let expenseCronNextAt = Infinity; // armed only after startup passes
 let expenseCronRunning = false;
 async function runExpenseCron() {
   if (!expenseCronActive || expenseCronRunning || stopping || Date.now() < expenseCronNextAt) return;
@@ -304,19 +461,23 @@ async function runExpenseCron() {
 // 'degraded' means the worker process is alive but reconciliation failed;
 // missing/expired means no recent successful heartbeat. Contains no PII.
 async function heartbeat(reconcilerHealthy) {
-  if (stopping) return;
+  if (stopping) return false;
   try {
-    const client = await queue.client;
-    await client.set(heartbeatKey, (reconcilerHealthy ? 'ok:' : 'degraded:') + Date.now(), 'PX', HEARTBEAT_TTL_MS);
+    const client = await queue.getBackend().client;
+    await client.set(heartbeatKey, (reconcilerHealthy ? 'ok:' : 'degraded:') + Date.now(), { PX: HEARTBEAT_TTL_MS });
+    return true;
   } catch {
     console.error('[erp-worker] HEARTBEAT_WRITE_FAILED');
+    return false;
   }
 }
 
+// Resolves true only when this pass reconciled AND the heartbeat was written.
 async function publishPending() {
-  if (publishing || stopping) return;
+  if (publishing || stopping) return false;
   publishing = true;
   let reconcilerHealthy = true;
+  let beat = false;
   try {
     const rows = await pool.query(
       'SELECT "id" FROM "ErpJobOutbox" WHERE "status"=$1 AND "kind"=$2 AND "nextAttemptAt"<=NOW() ORDER BY "nextAttemptAt" ASC LIMIT $3',
@@ -334,53 +495,64 @@ async function publishPending() {
     reconcilerHealthy = false;
     console.error('[erp-worker] RECONCILE_FAILED');
   } finally {
-    await heartbeat(reconcilerHealthy);
+    beat = await heartbeat(reconcilerHealthy);
     publishing = false;
   }
+  return reconcilerHealthy && beat;
 }
 
-async function start() {
-  try {
-    await pool.query('SELECT "id" FROM "ErpJobOutbox" LIMIT 0');
-    await queue.waitUntilReady();
-    await worker.waitUntilReady();
-    if (reportWorkspace) {
-      await reportQueue.waitUntilReady();
-      await reportWorker.waitUntilReady();
-      await pool.query('SELECT "id" FROM "ErpJobDelivery" LIMIT 0');
-    }
-    if (notificationsActive) {
-      await notificationQueue.waitUntilReady();
-      await notificationWorker.waitUntilReady();
-      await pool.query('SELECT "id" FROM "ErpJobDelivery" LIMIT 0');
-    }
-  } catch {
-    fail('WORKER_STARTUP_PREFLIGHT_FAILED');
+// Start each run loop once; an unexpected end of a long-lived loop is unhealthy.
+function superviseLoop(label, consumer) {
+  consumer.run().then(
+    () => { if (!stopping) void fatal(new StartupError('WORKER_LOOP_ENDED_' + label)); },
+    () => { if (!stopping) void fatal(new StartupError('WORKER_LOOP_FAILED_' + label)); },
+  );
+}
+
+async function bootstrap() {
+  const config = readConfig();
+  checkDrivers();
+  await importRuntime();
+  ({ connection, prefix } = config);
+  heartbeatKey = prefix + ':worker:heartbeat';
+  reportWorkspace = workerReportFlag();
+  notificationFlags = workerNotificationChannels();
+  notificationsActive = notificationFlags.email || notificationFlags.push;
+
+  const deadline = Date.now() + START_BUDGET_MS;
+  const budget = (promise, code) => withDeadline(promise, deadline - Date.now(), code);
+
+  openPool();
+  await probeDatabase(budget);
+
+  if (CHECK_ONLY) {
+    await probeRedis(budget);
+    console.log('[erp-worker] CHECK_OK');
+    return shutdown('CHECK_OK', 0);
   }
-  console.log('[erp-worker] READY');
-  void publishPending();
-}
-const tick = setInterval(() => { void publishPending(); void runExpenseCron(); }, POLL_MS);
-tick.unref();
 
-async function shutdown() {
-  if (stopping) return;
-  stopping = true;
-  clearInterval(tick);
-  console.log('[erp-worker] DRAINING');
-  if (reportWorker) await reportWorker.close().catch(() => undefined);
-  if (reportQueue) await reportQueue.close().catch(() => undefined);
-  if (notificationWorker) await notificationWorker.close().catch(() => undefined);
-  if (notificationQueue) await notificationQueue.close().catch(() => undefined);
-  await worker.close().catch(() => undefined);
-  await queue.close().catch(() => undefined);
-  await pool.end().catch(() => undefined);
-  process.exit(0);
+  buildConsumers();
+  const handles = [queue, worker, reportQueue, reportWorker, notificationQueue, notificationWorker]
+    .filter(Boolean);
+  try {
+    await budget(Promise.all(handles.map((handle) => handle.waitUntilReady())), 'REDIS_NOT_READY');
+    const client = await budget(queue.getBackend().client, 'REDIS_NOT_READY');
+    await budget(client.get(heartbeatKey), 'REDIS_NOT_READY');
+  } catch (error) {
+    redisFailure(error);
+  }
+
+  // All preflight checks passed: only now may anything consume, publish or schedule.
+  for (const [label, consumer] of [['INAPP', worker], ['REPORT', reportWorker], ['NOTIFICATION', notificationWorker]]) {
+    if (consumer) superviseLoop(label, consumer);
+  }
+  if (!(await publishPending())) throw new StartupError('FIRST_RECONCILE_FAILED');
+  ready = true;
+  console.log('[erp-worker] READY');
+  expenseCronNextAt = Date.now() + EXPENSE_CRON_FIRST_MS;
+  const tick = setInterval(() => { void publishPending(); void runExpenseCron(); }, POLL_MS);
+  tick.unref();
+  onCleanup('scheduler', () => clearInterval(tick));
 }
-process.on('SIGTERM', () => void shutdown());
-process.on('SIGINT', () => void shutdown());
-process.on('unhandledRejection', () => {
-  console.error('[erp-worker] UNHANDLED_REJECTION');
-  void shutdown();
-});
-await start();
+
+bootstrap().catch((error) => fatal(error));

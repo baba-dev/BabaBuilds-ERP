@@ -2,6 +2,8 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { prisma } from '@/lib/prisma';
 import { recordDeadlineInAppJob } from '@/lib/jobs/outbox';
+import Redis from 'ioredis';
+import { PERMANENT, goodEnv, run } from '../helpers/worker-process';
 
 const live = process.env.CI_REDIS_JOBS_TESTS === '1';
 const suite = live ? describe : describe.skip;
@@ -96,4 +98,57 @@ suite('Phase 4 real PostgreSQL 17 + Redis 7 worker', () => {
     }))?.status === 'DONE');
     expect(await count()).toBe(1);
   }, 30000);
+});
+
+suite('Phase 4 worker startup against real Redis and PostgreSQL', () => {
+  const redis = new Redis(6387, '127.0.0.1', { username: 'erp_jobs',
+    password: 'ci-test-worker-only-password', lazyConnect: true, maxRetriesPerRequest: 1 });
+  afterAll(() => { redis.disconnect(); });
+
+  async function keys() {
+    if (redis.status === 'wait') await redis.connect();
+    return (await redis.keys('erp:ci:v1:jobs:*')).sort();
+  }
+
+  it('--check passes, exits by itself and writes nothing (no meta, queues or heartbeat)', async () => {
+    const before = await keys();
+    const result = await run(['--check'], goodEnv);
+    expect(result.output).toContain('[erp-worker] CHECK_OK');
+    expect(result.code).toBe(0);
+    expect(await keys()).toEqual(before);
+    expect(result.output).not.toContain('READY');
+  });
+
+  it('wrong password fails fast and permanently with no keys created', async () => {
+    const before = await keys();
+    const result = await run([], { ...goodEnv,
+      ERP_REDIS_JOB_URL: 'redis://erp_jobs:wrong@127.0.0.1:6387/0' });
+    expect(result.code).toBe(PERMANENT);
+    expect(result.output).toContain('REDIS_AUTH_FAILED');
+    expect(result.ms).toBeLessThan(5000);
+    expect(await keys()).toEqual(before);
+  });
+
+  it('a namespace outside the ACL prefix fails permanently, in live and check mode', async () => {
+    for (const args of [[], ['--check']]) {
+      const result = await run(args, { ...goodEnv, ERP_REDIS_NAMESPACE: 'erp:other:v1' });
+      expect(result.code).toBe(PERMANENT);
+      expect(result.output).toContain('REDIS_ACL_DENIED');
+      expect(result.output).not.toContain('READY');
+    }
+  });
+
+  it('unavailable PostgreSQL is a restartable failure with no READY', async () => {
+    const result = await run([], { ...goodEnv, DATABASE_URL: 'postgresql://x:y@127.0.0.1:1/none' });
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('POSTGRES_UNAVAILABLE');
+    expect(result.output).not.toContain('READY');
+  });
+
+  it('missing delivery schema is permanent', async () => {
+    const url = (goodEnv.DATABASE_URL || '').replace(/\/[^/?]+(\?|$)/, '/postgres$1');
+    const result = await run(['--check'], { ...goodEnv, DATABASE_URL: url });
+    expect(result.code).toBe(PERMANENT);
+    expect(result.output).toContain('POSTGRES_SCHEMA_MISSING');
+  });
 });
