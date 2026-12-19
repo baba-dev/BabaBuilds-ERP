@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { effectiveAccess, planChange, type WorkspacePlanState } from "@/lib/admin/plans";
 import { hasFullPaidFeatures } from "@/lib/entitlements";
 
@@ -6,6 +6,11 @@ const NOW = new Date("2026-11-10T00:00:00Z");
 const day = (n: number) => new Date(NOW.getTime() + n * 86_400_000);
 const free: WorkspacePlanState = { subscriptionStatus: "FREE", planTier: "FREE", subscriptionEndsAt: null, planInterval: null };
 const ok = (r: ReturnType<typeof planChange>) => { if ("error" in r) throw new Error(r.error); return r.data as Record<string, unknown>; };
+
+// hasFullPaidFeatures reads the real clock while these cases use a fixed NOW, so pin the clock to NOW;
+// otherwise the 30-day end date silently expires once the real date passes NOW + 30 days.
+beforeAll(() => { vi.useFakeTimers(); vi.setSystemTime(NOW); });
+afterAll(() => { vi.useRealTimers(); });
 
 describe("plan changes", () => {
   it("setting a plan sets the end date, which is what actually grants paid access", () => {
