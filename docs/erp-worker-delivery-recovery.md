@@ -8,6 +8,11 @@ DATABASE_URL=... ERP_REDIS_JOB_URL=... ERP_REDIS_NAMESPACE=... \
   node scripts/operations/erp-delivery-preflight.mjs --redis --require-no-active-claims
 ```
 
+The report ends with `recoveryApproval`: `approved_pending` and `approved_attempted_unresolved` are the two numbers the protected
+recovery workflow (`erp-worker-recovery.yml`) asks for, counted exactly as the recovery operator recounts them before the
+start (every `PENDING` external row, and every external row with an attempt marker still `PENDING`, `CLAIMED` or `UNCERTAIN`).
+Enter them only after reviewing the report; the operator refuses to start if the live counts are higher or any `CLAIMED` row exists.
+
 Exit 3 means a valid-lease claim exists: the owner must finish; recheck after the drain. `review` lists items that
 need a named owner and the existing audited recovery path (`/admin/jobs/deliveries`, typed confirmation, audit log).
 
