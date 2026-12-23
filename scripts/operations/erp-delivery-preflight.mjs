@@ -14,6 +14,8 @@ import process from 'node:process';
 
 export const RATES = { notificationsPerMinute: 20, reportsPerMinute: 6 };
 const NOTIFY = new Set(['EMAIL', 'PUSH']);
+// The channels the recovery operator counts (same list as its SQL); anything else is not external delivery.
+const EXTERNAL = new Set(['EMAIL', 'PUSH', 'REPORT_EMAIL']);
 
 export const QUERIES = {
   ledger:
@@ -78,6 +80,19 @@ export function summarize({ ledger, due, claims, outbox, queues = null }) {
       unexplainedDelta: inQueue - dbDueExternal };
     if (queueReport.unexplainedDelta !== 0) review.push('QUEUE_DATABASE_MISMATCH');
   }
+  // The two numbers the protected recovery dispatch asks for, computed exactly as the operator
+  // recounts them before the start: every PENDING external row, and every external row that has
+  // an attempt marker and is still PENDING, CLAIMED or UNCERTAIN.
+  const external = ledger.filter((r) => EXTERNAL.has(r.channel));
+  const approvedPending = sum(external.filter((r) => r.status === 'PENDING'), 'n');
+  const approvedAttemptedUnresolved = sum(
+    external.filter((r) => r.attempted && ['PENDING', 'CLAIMED', 'UNCERTAIN'].includes(r.status)), 'n');
+  const recoveryApproval = {
+    approved_pending: approvedPending,
+    approved_attempted_unresolved: approvedAttemptedUnresolved,
+    operatorSnapshot: 'pending=' + approvedPending + ' attempted_unresolved=' + approvedAttemptedUnresolved,
+    note: 'review first; the recovery operator refuses to start if the live counts are higher or any CLAIMED row exists',
+  };
   return {
     schema: 1,
     deliveries: byChannelStatus,
@@ -87,6 +102,7 @@ export function summarize({ ledger, due, claims, outbox, queues = null }) {
     inAppOutbox: { due: outbox.due, pending: outbox.pending, failed: outbox.failed },
     queues: queueReport,
     estimate: { minDrainMinutes, note: 'lower bound from 20 notifications and 6 reports per minute' },
+    recoveryApproval,
     blockers, review,
   };
 }
